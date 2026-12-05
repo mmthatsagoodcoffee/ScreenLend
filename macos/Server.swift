@@ -1,0 +1,215 @@
+import Foundation
+import Darwin
+
+final class StreamServer {
+    private let bindHost: String
+    private let port: UInt16
+    private let onClientConnected: () -> Void
+    private var listenFD: Int32 = -1
+    private var clientFD: Int32 = -1
+    private let stateLock = NSLock()
+    private let sendQueue = DispatchQueue(label: "io.chromabridge.send", qos: .userInteractive)
+    private var acceptThread: Thread?
+    private var running = false
+    private var pendingPackets = 0
+    private var waitingForKeyFrame = false
+    private(set) var bytesSentTotal: UInt64 = 0
+    private(set) var framesSentTotal: UInt64 = 0
+    private(set) var droppedFramesTotal: UInt64 = 0
+
+    init(bindHost: String = "0.0.0.0", port: UInt16, onClientConnected: @escaping () -> Void) {
+        self.bindHost = bindHost
+        self.port = port
+        self.onClientConnected = onClientConnected
+    }
+
+    func hasClient() -> Bool {
+        stateLock.lock()
+        let active = clientFD >= 0
+        stateLock.unlock()
+        return active
+    }
+
+    func start() throws {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: "StreamServer", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "socket() failed: \(errno)"])
+        }
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        if bindHost == "0.0.0.0" || bindHost.isEmpty {
+            addr.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
+        } else {
+            var parsed = in_addr()
+            guard inet_pton(AF_INET, bindHost, &parsed) == 1 else {
+                close(fd)
+                throw NSError(domain: "StreamServer", code: 22, userInfo: [NSLocalizedDescriptionKey: "Invalid bind IPv4 address: \(bindHost)"])
+            }
+            addr.sin_addr = parsed
+        }
+
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0 else {
+            let e = errno
+            close(fd)
+            throw NSError(domain: "StreamServer", code: Int(e), userInfo: [NSLocalizedDescriptionKey: "bind(\(bindHost):\(port)) failed: \(e)"])
+        }
+        guard listen(fd, 4) == 0 else {
+            let e = errno
+            close(fd)
+            throw NSError(domain: "StreamServer", code: Int(e), userInfo: [NSLocalizedDescriptionKey: "listen() failed: \(e)"])
+        }
+
+        listenFD = fd
+        running = true
+        let t = Thread { [weak self] in self?.acceptLoop() }
+        t.name = "ChromaBridge.Accept"
+        acceptThread = t
+        t.start()
+    }
+
+    private func acceptLoop() {
+        while running {
+            var caddr = sockaddr_in()
+            var clen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let cfd = withUnsafeMutablePointer(to: &caddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.accept(listenFD, $0, &clen)
+                }
+            }
+            if cfd < 0 {
+                if !running { break }
+                usleep(50_000)
+                continue
+            }
+
+            var one: Int32 = 1
+            setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            var sndBuf: Int32 = 512 * 1024
+            setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
+            var tv = timeval(tv_sec: 2, tv_usec: 0)
+            setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            var ipAddr = caddr.sin_addr
+            inet_ntop(AF_INET, &ipAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
+            let ipStr = String(cString: ipBuf)
+
+            stateLock.lock()
+            let oldFD = clientFD
+            clientFD = cfd
+            waitingForKeyFrame = true
+            pendingPackets = 0
+            stateLock.unlock()
+
+            if oldFD >= 0 {
+                Darwin.shutdown(oldFD, SHUT_RDWR)
+                Darwin.close(oldFD)
+            }
+
+            fputs("[server] client connected from \(ipStr)\n", stderr)
+            onClientConnected()
+        }
+    }
+
+    func sendFrame(_ data: Data, isKeyFrame: Bool, requestKeyFrame: @escaping () -> Void) {
+        stateLock.lock()
+        guard clientFD >= 0 else {
+            stateLock.unlock()
+            return
+        }
+        if waitingForKeyFrame {
+            if !isKeyFrame {
+                stateLock.unlock()
+                return
+            }
+            waitingForKeyFrame = false
+        }
+        if pendingPackets >= 4 && !isKeyFrame {
+            droppedFramesTotal += 1
+            waitingForKeyFrame = true
+            stateLock.unlock()
+            requestKeyFrame()
+            return
+        }
+        pendingPackets += 1
+        let targetFD = clientFD
+        stateLock.unlock()
+
+        sendQueue.async { [weak self] in
+            guard let self = self else { return }
+            let ok = self.writeAll(fd: targetFD, data: data)
+            self.stateLock.lock()
+            if self.pendingPackets > 0 { self.pendingPackets -= 1 }
+            if ok {
+                self.bytesSentTotal += UInt64(data.count)
+                self.framesSentTotal += 1
+            } else if self.clientFD == targetFD {
+                self.clientFD = -1
+                self.waitingForKeyFrame = true
+                Darwin.shutdown(targetFD, SHUT_RDWR)
+                Darwin.close(targetFD)
+                fputs("[server] client disconnected\n", stderr)
+            }
+            self.stateLock.unlock()
+        }
+    }
+
+    private func writeAll(fd: Int32, data: Data) -> Bool {
+        return data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return true }
+            var sent = 0
+            let total = rawBuf.count
+            while sent < total {
+                let n = Darwin.send(fd, base.advanced(by: sent), total - sent, 0)
+                if n <= 0 {
+                    if n < 0 && errno == EINTR { continue }
+                    return false
+                }
+                sent += n
+            }
+            return true
+        }
+    }
+
+    func disconnectClient() {
+        stateLock.lock()
+        let cfd = clientFD
+        clientFD = -1
+        waitingForKeyFrame = true
+        pendingPackets = 0
+        stateLock.unlock()
+        if cfd >= 0 {
+            Darwin.shutdown(cfd, SHUT_RDWR)
+            Darwin.close(cfd)
+            fputs("[server] client disconnected (parked)\n", stderr)
+        }
+    }
+
+    func stop() {
+        running = false
+        if listenFD >= 0 {
+            Darwin.shutdown(listenFD, SHUT_RDWR)
+            Darwin.close(listenFD)
+            listenFD = -1
+        }
+        stateLock.lock()
+        let cfd = clientFD
+        clientFD = -1
+        stateLock.unlock()
+        if cfd >= 0 {
+            Darwin.shutdown(cfd, SHUT_RDWR)
+            Darwin.close(cfd)
+        }
+    }
+}

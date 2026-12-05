@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  windows-build-and-vet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
+      - name: Go vet & cross-compile Windows receiver
+        run: |
+          cd windows
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-H=windowsgui -s -w" -o /tmp/chromabridge-win.exe .
+
+  macos-build-and-lint:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell syntax check
+        run: |
+          zsh -n cli/chromabridge macos/build.sh windows/build.sh scripts/install-mac.sh scripts/deploy-via-ssh.sh
+      - name: Build macOS sender
+        run: |
+          chmod +x macos/build.sh
+          ./macos/build.sh
+          ./build/ChromaBridge.app/Contents/Helpers/ChromaBridgeSender --help

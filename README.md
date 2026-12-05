@@ -1,0 +1,257 @@
+<div align="center">
+
+<img src="assets/logo.png" width="112" height="112" alt="ChromaBridge Logo" />
+
+# ChromaBridge
+
+**Turn your Windows PC monitor into a razor-sharp, true `YUV 4:4:4` extended display for Apple Silicon Mac — with 1-second switching back to native Windows.**
+
+[![CI](https://github.com/xx2689/chromabridge/actions/workflows/ci.yml/badge.svg)](https://github.com/xx2689/chromabridge/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/xx2689/chromabridge?color=blue)](https://github.com/xx2689/chromabridge/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-black?logo=apple)](macos/)
+[![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?logo=windows)](windows/)
+
+**English** · [简体中文](docs/README.zh-CN.md) · [Architecture](docs/ARCHITECTURE.md) · [AI Auto-Deploy](docs/AGENT_DEPLOY.md)
+
+</div>
+
+---
+
+## Overview
+
+Many developers keep both an **Apple Silicon MacBook** (where base M-series models natively drive only one external hardware monitor) and a **Windows desktop** on the same desk. Most of the day is spent on macOS, leaving the Windows monitor idle—yet you still need to jump back to native Windows for debugging or Windows-only workflows.
+
+**ChromaBridge** bridges that monitor over your existing local network with zero extra cables or dongles:
+
+- **True `YUV 4:4:4` text fidelity** — Direct Apple Silicon `VideoToolbox` hardware `HEVC_Main444_AutoLevel` (`yuv444p`, Rec. 709) encoding for crisp 1:1 code and UI rendering.
+- **Near-zero idle overhead** — Event-driven zero-copy `CGDisplayStream` (`IOSurface`) capture sends frames only when pixels or the cursor actually change (`0.0%` Mac CPU and `~0.14 Mbps` LAN bandwidth while reading static code).
+- **1-second mode switching** — Switch seamlessly between a Mac extended display (`chromabridge mac`) and your native Windows desktop (`chromabridge win`), with optional automatic [Deskflow](https://github.com/deskflow/deskflow) pause/resume.
+
+---
+
+## Highlights
+
+- **Native `179 KB` macOS Sender, Zero Dependencies** — Pure Swift using Apple's `CGVirtualDisplay`, `CGDisplayStream`, `IOSurface`, and `VideoToolbox`. No third-party runtime, no WebUI, no pairing PINs, and no resident background daemon when turned off.
+- **Full Chroma (`4:4:4`) End-to-End** — Preserves full per-pixel chroma resolution (`1920×1080` chroma on a `1920×1080` display, rather than quarter-resolution `4:2:0` chroma), keeping syntax highlighting, thin fonts, and dark themes crisp.
+- **Low-Latency Pipeline** — Zero B-frames (`AllowFrameReordering=false`), `MaxFrameDelayCount=1`, an HEVC Access Unit Delimiter (AUD) appended to every frame for immediate parser flush, `swapchain-depth=1`, and tight TCP backpressure dropping.
+- **Smart Windows GPU Decoder Selection** — Automatically picks the best 4:4:4 decoder per GPU (`hevc_qsv` via Intel oneVPL on Intel GPUs, `nvdec` on NVIDIA GPUs, or zero-frame-delay slice-threaded CPU decoding elsewhere), with manual override via `--decoder`.
+- **AI-Agent Deploy Ready** — Ships with a structured [AI Auto-Deploy Runbook](docs/AGENT_DEPLOY.md) so Claude Code, Codex, Antigravity, Cursor, or Gemini CLI can deploy and verify both machines automatically.
+
+---
+
+## Comparison
+
+ChromaBridge is purpose-built for a narrow workflow: **using a LAN Windows PC monitor as a crisp coding/office extended display for an Apple Silicon Mac**. Every architecture makes different trade-offs—here is an objective comparison across common solutions:
+
+| Capability | **ChromaBridge** | Sunshine + Moonlight *(macOS host)* | DisplayLink Dock | VNC / Deskreen / Browser-based |
+| --- | --- | --- | --- | --- |
+| **Primary Focus** | Dedicated Mac → Windows coding/office display | General-purpose game & remote streaming | Hardware multi-monitor expansion | Cross-platform screen viewing |
+| **Chroma Subsampling (1080p)** | **Native `YUV 4:4:4`** (`HEVC RExt`, HW) | `YUV 4:2:0` on macOS host *(1)* | Native RGB over USB | Varies (RGB or lossy WebRTC/JPEG) |
+| **Static Screen Overhead** | **Event-driven (`0.0%` Mac CPU, `~0.14 Mbps`)** | Continuous frame streaming | Continuous USB/CPU driver | Moderate–high polling/encoding |
+| **Extra Hardware / Cables** | **None** (uses existing LAN) | None | Dock (USD 50–200) + cables | None |
+| **Mac Footprint & Setup** | **179 KB native Swift**, zero deps, no pairing | Virtual display app + Sunshine + WebUI pairing | Kernel/System Extension driver | Host app + browser/client |
+| **1-Second Switch to Native Windows** | **Built-in CLI (`chromabridge mac/win`)** + Deskflow hook | Manual disconnect / scripting | Unplug cable or switch monitor input | Close/minimize browser window |
+| **Audio / Gamepad / HDR / WAN** | Not included *(display-only by design)* | **Full support** | Audio via dock (no WAN) | Varies |
+| **Windows / Linux Host Support** | macOS Apple Silicon host only | **Windows, Linux & macOS hosts** | **Cross-platform** | **Cross-platform** |
+
+*(1) Based on testing Sunshine `v2026.914` on Apple Silicon macOS, where both `videotoolbox` and software encoders currently negotiate `4:2:0`. If you need full game streaming, HDR, audio, or WAN access, Sunshine + Moonlight is an excellent choice.*
+
+---
+
+## Measured Performance
+
+Measured on **MacBook Pro (Apple M1, 8-core, 16 GB)** → 5 GHz Office Wi-Fi (~3 ms RTT) → **Windows 11 Pro (Intel UHD Graphics 730, `1920×1080`)**:
+
+| Metric | Measured Result |
+| --- | --- |
+| **Verified Bitstream (`ffprobe`)** | `hevc (Rext)`, `pix_fmt=yuv444p`, `1920×1080 @ 60 Hz`, `has_b_frames=0`, `bt709`, `HW=1` |
+| **Mac Sender — Static / Reading** | **`0.0%` CPU**, `36 MB` RAM, **`0.14–1.5 Mbps`** LAN, `0` dropped frames |
+| **Mac Sender — Active 60 fps Motion** | `~3–7%` single-core (<1% total 8-core M1), bursts up to configured bitrate (`20 Mbps` default) |
+| **Windows Receiver (Intel UHD 730)** | `hevc_qsv` (`async_depth=1` → `1920×1080 vuyx`), **`~0.6%` total CPU** (16 threads), `~5%` GPU VideoDecode, `0.3 s` cold start |
+
+---
+
+## Quick Start
+
+### Option 1 — Download Prebuilt Apps (1 Mac App + 1 Windows Exe)
+
+Grab the two files from [GitHub Releases](https://github.com/xx2689/chromabridge/releases/latest):
+
+1. **macOS**: Download **`ChromaBridge-macos-arm64.zip`**, unzip, and open **`ChromaBridge.app`** (includes menu bar switcher, global hotkey `⌘⌥⇧W`, embedded HEVC 4:4:4 sender, and CLI).
+2. **Windows**: Download **`ChromaBridge-windows-amd64.exe`** and run:
+   ```powershell
+   .\ChromaBridge-windows-amd64.exe --host <MAC_LAN_IP>
+   ```
+   *(On first run, it automatically downloads and unpacks portable `mpv` beside itself.)*
+
+### Option 2 — Auto-Deploy with an AI Coding Agent (1-Click SSH Setup)
+
+If you use **Claude Code, Codex, Antigravity, Cursor, or Gemini CLI**, paste this prompt:
+
+> Read `https://github.com/xx2689/chromabridge/blob/main/docs/AGENT_DEPLOY.md` and deploy ChromaBridge across my Mac and LAN Windows PC (`<user>@<win-ip>`). Auto-detect the Windows monitor resolution, verify true `4:4:4` streaming, and test `chromabridge mac / win` switching.
+
+### Option 3 — Install / Build from Source
+
+#### 1. macOS (Apple Silicon, macOS 12+)
+
+Requires Xcode Command Line Tools (`swiftc`).
+
+```bash
+git clone https://github.com/xx2689/chromabridge.git
+cd chromabridge
+./scripts/install-mac.sh
+
+# Verify Apple Silicon hardware HEVC 4:4:4 support & network
+chromabridge doctor
+```
+
+#### 2. Windows (Windows 10/11 x64)
+
+- **Via SSH from macOS** (recommended for 1-click remote switching; requires Go on macOS to cross-compile):
+  ```bash
+  ./scripts/deploy-via-ssh.sh <user>@<windows-ip>
+  chromabridge init --win-ssh <user>@<windows-ip> --width 1920 --height 1080 --fps 60
+  ```
+- **Or directly on Windows** (Administrator PowerShell):
+  ```powershell
+  irm https://raw.githubusercontent.com/xx2689/chromabridge/main/scripts/install-win.ps1 | iex
+  ```
+
+```bash
+make build-macos    # Produces unified build/ChromaBridge.app (macOS arm64)
+make build-windows  # Produces build/chromabridge-win.exe (Windows amd64, CGO_ENABLED=0)
+make test           # Shell syntax check + Go vet
+```
+
+---
+
+## Daily Usage & Hotkeys
+
+### macOS Menu Bar & Global Hotkey (No Terminal Needed)
+
+Launch the lightweight native menu bar switcher (`0%` idle CPU, no Accessibility permission required):
+
+```bash
+chromabridge menu
+```
+
+- **Global hotkey `⌘ + ⌥ + ⇧ + W`** — Toggle seamlessly between Mac 4:4:4 extended display and native Windows desktop from any app.
+- Click the menu bar display icon to check live status, switch modes, or stop all processes.
+
+### Windows Local Hotkeys
+
+When seated at the Windows keyboard, you can also control the fullscreen receiver directly:
+
+| Shortcut | Action |
+| --- | --- |
+| **`Alt + F4`** or **`Ctrl + Alt + Q`** | Cleanly exit receiver back to native Windows desktop *(no auto-reconnect)* |
+| **`Ctrl + Alt + F`** | Toggle borderless fullscreen ↔ windowed mode |
+| **`Ctrl + Alt + M`** | Minimize to Windows taskbar without disconnecting |
+| **`Win + D`** / **`Alt + Tab`** | Temporarily reveal Windows desktop |
+
+*(Unexpected network drops or Mac restarts still auto-reconnect automatically.)*
+
+### CLI Reference
+
+```bash
+chromabridge mac      # Switch Windows monitor into Mac 4:4:4 extended display
+chromabridge win      # Restore native Windows desktop in ~1s (+ resume Deskflow)
+chromabridge toggle   # Toggle between Mac display mode and Windows mode
+chromabridge menu     # Launch native macOS menu bar switcher (⌘⌥⇧W)
+chromabridge status   # Inspect Mac sender, Windows receiver, and Deskflow state
+chromabridge off      # Stop all processes cleanly (zero background daemons)
+chromabridge doctor   # Probe VideoToolbox HEVC 4:4:4 hardware support & SSH
+```
+
+> **First-run notes**:
+> 1. macOS requires **Screen Recording** permission once (**System Settings → Privacy & Security → Screen & System Audio Recording**).
+> 2. Arrange `ChromaBridge 4:4:4` to the left/right of your existing monitors in **System Settings → Displays** once; macOS remembers its position via its stable virtual display ID.
+
+### Direct Mode (Without SSH)
+
+```bash
+# macOS
+/Applications/ChromaBridge.app/Contents/Helpers/ChromaBridgeSender \
+  --width 1920 --height 1080 --fps 60 --bitrate 20
+
+# Windows (replace with your Mac's LAN IPv4)
+.\ChromaBridge-windows-amd64.exe --host 192.168.1.20
+```
+
+---
+
+## How It Works
+
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│ macOS (Apple Silicon) — ChromaBridgeSender.app (179 KB Native Swift)    │
+│                                                                         │
+│  CGVirtualDisplay (1920×1080@60Hz, sRGB / BT.709)                       │
+│        │  Event-driven dirty rects (0 fps when static)                  │
+│        ▼                                                                │
+│  CGDisplayStream ──▶ Zero-Copy IOSurface ──▶ CVPixelBuffer (32BGRA)     │
+│        │  HEVC_Main444_AutoLevel (HW=1, MaxFrameDelay=1, 0 B-frames)    │
+│        ▼                                                                │
+│  VideoToolbox ──▶ Annex-B (VPS/SPS/PPS + Frame + AUD Immediate Flush)   │
+│        │  TCP_NODELAY (:48100, 512 KB tight buffer)                     │
+└────────┼────────────────────────────────────────────────────────────────┘
+         │  Local Network (~3 ms RTT)
+         ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Windows 10/11 x64 — chromabridge-win.exe (Go) + Portable mpv (D3D11)    │
+│                                                                         │
+│  Auto GPU Decoder Selection:                                            │
+│    • Intel  ──▶ hevc_qsv (oneVPL HW 4:4:4, async_depth=1 → vuyx)        │
+│    • NVIDIA ──▶ nvdec (HW 4:4:4)                                        │
+│    • Other  ──▶ 4-thread slice CPU decode (zero frame-delay fallback)   │
+│        │  libplacebo D3D11 (swapchain-depth=1, sync-interval=0)         │
+│        ▼                                                                │
+│  Borderless Fullscreen 1:1 Pixel-Exact Display (Keep-Awake + Reconnect) │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+For deeper technical notes (including pixel formats, AUD flushing, and Intel Vulkan Video driver quirks), see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+---
+
+## Requirements & Compatibility
+
+| Component | Requirement |
+| --- | --- |
+| **macOS Sender** | Apple Silicon (M-series), macOS 12+, Xcode Command Line Tools (`swiftc`) |
+| **Windows Receiver** | Windows 10 / 11 (x64) with Direct3D 11 GPU (Intel / NVIDIA / AMD) |
+| **Network** | Same LAN (5 GHz Wi-Fi or Ethernet; ~1–20 Mbps depending on motion) |
+
+**Windows Decoder Matrix (`--decoder`):**
+
+| Mode | Target GPU | Notes |
+| --- | --- | --- |
+| `auto` *(default)* | Any | Auto-selects `nvdec` (NVIDIA), `qsv` (Intel), or `cpu` (others) |
+| `qsv` | Intel iGPU / Arc | Hardware HEVC 4:4:4 via oneVPL (`async_depth=1`), avoids Intel Windows Vulkan 4:4:4 driver issues |
+| `nvdec` | NVIDIA RTX 20+ | Hardware HEVC 4:4:4 decode |
+| `cpu` | Any / AMD | 4-thread slice-based decoding with zero frame-reorder latency |
+
+---
+
+## Security Model
+
+ChromaBridge streams raw desktop frames over TCP on a **trusted local network** (home/office LAN or private Tailscale/WireGuard overlay). It does not encrypt or authenticate the video stream. Do not expose TCP port `48100` to untrusted networks; use `--bind <LAN_OR_VPN_IP>` on macOS to restrict listening to a specific interface. See [SECURITY.md](SECURITY.md) for details.
+
+---
+
+## Acknowledgements
+
+ChromaBridge builds directly on the shoulders of excellent open-source projects and native OS frameworks:
+
+- [mpv](https://mpv.io/) & [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake) — ultra-low-latency Windows playback and D3D11/oneVPL integration
+- [FFmpeg](https://ffmpeg.org/) & [libplacebo](https://code.videolan.org/videolan/libplacebo) — HEVC RExt 4:4:4 decoding and pixel-exact GPU rendering
+- [Deskflow](https://github.com/deskflow/deskflow) — seamless cross-machine mouse & keyboard sharing when working in native Windows mode
+
+---
+
+## Contributing & License
+
+Contributions, bug reports, and GPU test reports are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
+
+Licensed under the [MIT License](LICENSE).
