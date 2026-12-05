@@ -139,6 +139,16 @@ chromabridge doctor   # 检查 VideoToolbox 4:4:4 硬件能力与 SSH 连通性
 
 ---
 
+## 丝滑拖窗与 Wi-Fi 优化建议
+
+- **匹配显示器刷新率**：在 `~/.config/chromabridge/config.env` 中将 `STREAM_FPS` 设为与 Windows 显示器一致的刷新率（如 `60` 或 `75`），避免 60fps 映射到 75Hz 屏幕产生拍频卡顿。
+- **macOS Wi-Fi `awdl0` 周期性断流排查**：macOS 无线网卡在非 149/44 信道上开启隔空投送/接力（`awdl0`）时，可能每隔 ~530ms 离道扫描约 ~90ms，导致拖动大窗口时每秒卡顿 2 次。运行 `chromabridge doctor` 可自动检测该问题；根治方法任选其一：
+  1. 将路由器 5GHz 信道设为 **149**（或 **44**），与 AWDL 社交信道一致（无需关闭隔空投送）；
+  2. Mac 接 **USB-C 千兆有线网卡**（彻底绕开 Wi-Fi 射频竞争）；
+  3. 或临时终端执行 `sudo ifconfig awdl0 down` 验证（随时可用 `sudo ifconfig awdl0 up` 恢复）。
+
+---
+
 ## 安全说明与致谢
 
 - **安全边界**：ChromaBridge 面向可信局域网（家庭/办公室内网或 Tailscale/WireGuard 专网）设计，视频流不加密、不鉴权，请勿将 `48100` 端口暴露至公网；可通过 `--bind <指定网卡IP>` 限定监听地址。详见 [SECURITY.md](../SECURITY.md)。

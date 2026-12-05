@@ -228,6 +228,12 @@ final class AppRunner {
 }
 
 let cfg = Config.parse()
+// Prevent macOS App Nap / efficiency-core throttling for real-time display streaming
+let activityToken = ProcessInfo.processInfo.beginActivity(
+    options: [.userInitiated, .latencyCritical],
+    reason: "ChromaBridge real-time virtual display streaming"
+)
+_ = activityToken
 let runner = AppRunner(config: cfg)
 
 signal(SIGPIPE, SIG_IGN)

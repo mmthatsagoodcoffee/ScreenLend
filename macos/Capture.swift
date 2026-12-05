@@ -32,10 +32,13 @@ final class DisplayCapture {
     }
 
     func start() throws {
+        // Use minimumFrameTime = 0 so CGDisplayStream delivers every virtual display VSync
+        // without rejecting callbacks that arrive <0.5ms early due to OS timer jitter.
+        // The virtual display's own refresh rate already paces WindowServer compositing.
         let props: [CFString: Any] = [
             CGDisplayStream.showCursor: kCFBooleanTrue as Any,
-            CGDisplayStream.minimumFrameTime: 1.0 / Double(fps),
-            CGDisplayStream.queueDepth: 2,
+            CGDisplayStream.minimumFrameTime: 0.0,
+            CGDisplayStream.queueDepth: 4,
             CGDisplayStream.preserveAspectRatio: kCFBooleanTrue as Any,
             CGDisplayStream.colorSpace: CGColorSpace(name: CGColorSpace.sRGB) as Any
         ]

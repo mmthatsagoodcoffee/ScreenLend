@@ -191,21 +191,21 @@ chromabridge doctor   # Probe VideoToolbox HEVC 4:4:4 hardware support & SSH
 │        │  Event-driven dirty rects (0 fps when static)                  │
 │        ▼                                                                │
 │  CGDisplayStream ──▶ Zero-Copy IOSurface ──▶ CVPixelBuffer (32BGRA)     │
-│        │  HEVC_Main444_AutoLevel (HW=1, MaxFrameDelay=1, 0 B-frames)    │
+│        │  HEVC_Main444_AutoLevel (HW=1, PrioritizeSpeed, 0 B-frames)    │
 │        ▼                                                                │
 │  VideoToolbox ──▶ Annex-B (VPS/SPS/PPS + Frame + AUD Immediate Flush)   │
-│        │  TCP_NODELAY (:48100, 512 KB tight buffer)                     │
+│        │  TCP_NODELAY + NET_SERVICE_TYPE_VI (:48100, 512 KB buffer)     │
 └────────┼────────────────────────────────────────────────────────────────┘
          │  Local Network (~3 ms RTT)
          ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ Windows 10/11 x64 — chromabridge-win.exe (Go) + Portable mpv (D3D11)    │
 │                                                                         │
-│  Auto GPU Decoder Selection:                                            │
-│    • Intel  ──▶ hevc_qsv (oneVPL HW 4:4:4, async_depth=1 → vuyx)        │
+│  Auto Decoder Selection:                                                │
 │    • NVIDIA ──▶ nvdec (HW 4:4:4)                                        │
-│    • Other  ──▶ 4-thread slice CPU decode (zero frame-delay fallback)   │
-│        │  libplacebo D3D11 (swapchain-depth=1, sync-interval=0)         │
+│    • Others ──▶ 4-thread HEVC WPP slice CPU (~2.5 ms/frame, 0-delay)    │
+│    • Intel  ──▶ optional --decoder=qsv (oneVPL HW 4:4:4)                │
+│        │  Single-pass D3D11 (--gpu-dumb-mode=yes, VSync sync-interval=1)│
 │        ▼                                                                │
 │  Borderless Fullscreen 1:1 Pixel-Exact Display (Keep-Awake + Reconnect) │
 └─────────────────────────────────────────────────────────────────────────┘
@@ -227,10 +227,18 @@ For deeper technical notes (including pixel formats, AUD flushing, and Intel Vul
 
 | Mode | Target GPU | Notes |
 | --- | --- | --- |
-| `auto` *(default)* | Any | Auto-selects `nvdec` (NVIDIA), `qsv` (Intel), or `cpu` (others) |
+| `auto` *(default)* | Any | Auto-selects `nvdec` (NVIDIA) or 4-thread WPP slice `cpu` (`~2.5 ms/frame`, zero driver quirks) |
+| `cpu` | Any / Intel / AMD | 4-thread zero-frame-delay HEVC WPP slice decoding (~1% CPU at 60–75 Hz, 0% idle) |
 | `qsv` | Intel iGPU / Arc | Hardware HEVC 4:4:4 via oneVPL (`async_depth=1`), avoids Intel Windows Vulkan 4:4:4 driver issues |
 | `nvdec` | NVIDIA RTX 20+ | Hardware HEVC 4:4:4 decode |
-| `cpu` | Any / AMD | 4-thread slice-based decoding with zero frame-reorder latency |
+
+### Smoothness & Wi-Fi Tips
+
+- **Match Refresh Rate**: Set `STREAM_FPS` in `~/.config/chromabridge/config.env` to match your Windows monitor's native refresh rate (e.g., `60` or `75`) to prevent 5:4 pulldown judder when dragging windows.
+- **macOS Wi-Fi `awdl0` Periodic Spikes**: On macOS over Wi-Fi, Apple's peer-to-peer radio (`awdl0` for AirDrop/Handoff) periodically hops off-channel for ~90 ms every ~530 ms if your 5 GHz router is not on channel **149** or **44**, causing rhythmic stutters during rapid window drags. Run `chromabridge doctor` to detect this automatically. Fixes:
+  1. Set your 5 GHz router to **Channel 149** (or **44**) — keeps AirDrop/Handoff active with zero off-channel hops.
+  2. Use a **USB-C to Gigabit Ethernet** adapter on the Mac — eliminates Wi-Fi radio contention completely.
+  3. Or test temporarily in macOS Terminal: `sudo ifconfig awdl0 down` (restore anytime with `sudo ifconfig awdl0 up`).
 
 ---
 

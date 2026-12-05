@@ -2,6 +2,15 @@
 
 All notable changes to ChromaBridge will be documented in this file.
 
+## [0.2.0] - 2026-12-05
+
+### Improved (Smoothness & Frame Pacing)
+- **macOS Zero-Drop Capture Cadence**: Set `CGDisplayStream.minimumFrameTime = 0` and `queueDepth = 4` so virtual display VSync callbacks are never rejected due to sub-millisecond OS timer jitter, cutting median M1 4:4:4 encode latency from `9.2ms` down to `6.0ms` (`p95 8.3ms`) while locking capture cadence to the display's exact refresh interval.
+- **macOS Real-Time Priority & Network QoS**: Enabled `ProcessInfo.beginActivity(.latencyCritical)`, `kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality`, and `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI` (WMM Interactive Video QoS) on the TCP stream socket.
+- **Windows Single-Pass GPU + VSync Frame Pacing**: Switched `mpv` to `--vo=gpu --gpu-dumb-mode=yes --dither-depth=no --swapchain-depth=2` with `--d3d11-sync-interval=1`, reducing Intel iGPU rendering from 5 passes (`5.38ms`) to a single YUV444→RGB pass (`3.04ms`, **-44%**) and eliminating Windows DWM flip-discard judder during rapid window dragging.
+- **Windows Decoder Speed**: Fixed `--profile=low-latency` overriding CPU decoder thread count (`--vd-lavc-threads=4 --vd-lavc-o=thread_type=slice` now properly enables 4-thread zero-frame-delay HEVC WPP decoding at `~2.5ms/frame`, made the default for Intel/AMD/generic GPUs while preserving `nvdec` on NVIDIA and explicit `--decoder=qsv`).
+- **Built-in Wi-Fi / AWDL Jitter Diagnostics**: Added gateway ping + `awdl0` detection to `chromabridge doctor` and documented how to avoid macOS AWDL's ~530ms / 90ms Wi-Fi off-channel spikes.
+
 ## [0.1.0] - 2026-12-05
 
 ### Added

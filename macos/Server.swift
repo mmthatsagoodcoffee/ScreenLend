@@ -95,6 +95,8 @@ final class StreamServer {
             var one: Int32 = 1
             setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            var serviceType: Int32 = NET_SERVICE_TYPE_VI
+            setsockopt(cfd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &serviceType, socklen_t(MemoryLayout<Int32>.size))
             var sndBuf: Int32 = 512 * 1024
             setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
             var tv = timeval(tv_sec: 2, tv_usec: 0)

@@ -364,6 +364,24 @@ SWIFT
   else
     echo "5. Windows SSH: not configured (run: chromabridge init --win-ssh user@win-ip)"
   fi
+
+  echo "6. Wi-Fi / macOS AWDL jitter check:"
+  local gw iface awdl_up
+  iface="$(/sbin/route -n get default 2>/dev/null | /usr/bin/awk '/interface:/{print $2}')"
+  gw="$(/sbin/route -n get default 2>/dev/null | /usr/bin/awk '/gateway:/{print $2}')"
+  awdl_up="$(/sbin/ifconfig awdl0 2>/dev/null | /usr/bin/grep -c 'RUNNING' || true)"
+  echo "   Default route: ${iface:-?} (gw ${gw:-?}), awdl0=$([[ "${awdl_up}" != "0" ]] && echo 'ACTIVE' || echo 'down')"
+  if [[ -n "${gw}" ]]; then
+    local ping_stats max_rtt
+    ping_stats="$(/sbin/ping -c 40 -i 0.03 -q "${gw}" 2>/dev/null | /usr/bin/tail -n 1 || true)"
+    echo "   Gateway ping (1.2s): ${ping_stats:-unavailable}"
+    max_rtt="$(echo "${ping_stats}" | /usr/bin/awk -F'/' '{print $6}' | /usr/bin/awk '{print int($1)}')"
+    if [[ -n "${max_rtt}" && "${max_rtt}" -ge 45 && "${awdl_up}" != "0" ]]; then
+      echo "   WARNING: Periodic Wi-Fi spike (${max_rtt}ms) with awdl0 ACTIVE!"
+      echo "   Tip: On macOS Wi-Fi, AWDL (AirDrop/Handoff) can hop off-channel ~90ms every ~530ms."
+      echo "   Fix: (1) Set 5 GHz router to channel 149 or 44, (2) use USB-C Ethernet, or (3) run: sudo ifconfig awdl0 down"
+    fi
+  fi
 }
 
 case "${1:-status}" in
