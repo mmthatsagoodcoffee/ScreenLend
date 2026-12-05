@@ -49,25 +49,25 @@ If `HEVC_Main444_AutoLevel` fails, stop and report that this Mac does not suppor
 
 ### Path A: Windows reachable via SSH (Recommended)
 
-1. Detect native Windows resolution and GPU vendor:
+1. Detect native Windows resolution, refresh rate, and GPU vendor:
    ```bash
    ssh <WIN_SSH> 'powershell -NoProfile -Command "Get-CimInstance Win32_VideoController | Select-Object Name,CurrentHorizontalResolution,CurrentVerticalResolution,CurrentRefreshRate"'
    ```
-   Record `<W>` (`CurrentHorizontalResolution`) and `<H>` (`CurrentVerticalResolution`).
+   Record `<W>` (`CurrentHorizontalResolution`), `<H>` (`CurrentVerticalResolution`), and `<FPS>` (`CurrentRefreshRate`, e.g. `60` or `75` — matching the monitor's native refresh rate prevents pulldown judder).
 
 2. Deploy Windows receiver + portable `mpv` + interactive Console Session Scheduled Task:
    - If Mac has `go`:
      ```bash
      ./scripts/deploy-via-ssh.sh <WIN_SSH>
      ```
-   - If Mac does NOT have `go`, download prebuilt `chromabridge-win-amd64.exe` directly on Windows:
+   - If Mac does NOT have `go`, download prebuilt `ChromaBridge-windows-amd64.exe` directly on Windows:
      ```bash
      ssh <WIN_SSH> 'powershell -NoProfile -Command "New-Item -ItemType Directory -Force C:\ProgramData\ChromaBridge | Out-Null; curl.exe -L -sS --fail -o C:\ProgramData\ChromaBridge\install-win.ps1 https://raw.githubusercontent.com/xx2689/chromabridge/main/scripts/install-win.ps1; powershell -ExecutionPolicy Bypass -File C:\ProgramData\ChromaBridge\install-win.ps1"'
      ```
 
-3. Initialize Mac CLI config:
+3. Initialize Mac CLI config (matching `<FPS>` to the Windows monitor):
    ```bash
-   chromabridge init --win-ssh <WIN_SSH> --width <W> --height <H> --fps 60 --bitrate 20
+   chromabridge init --win-ssh <WIN_SSH> --width <W> --height <H> --fps <FPS> --bitrate 20
    ```
 
 ### Path B: No SSH to Windows (Manual Windows Side)
@@ -104,9 +104,11 @@ If `HEVC_Main444_AutoLevel` fails, stop and report that this Mac does not suppor
    - `[stats] ... dropped=0`
 
 3. Verify Windows receiver log (`C:\ProgramData\ChromaBridge\mpv.log`):
-   - Confirm `VO: [gpu-next] <W>x<H> vuyx` (Intel QSV) OR `yuv444p` / `d3d11` (NVDEC/CPU)
+   - Confirm `VO: [gpu] <W>x<H> yuv444p` (4-thread WPP slice CPU default) OR `d3d11` (NVDEC) / `vuyx` (`--decoder=qsv`)
+   - Confirm `Requesting 4 threads for decoding.` (when using default `cpu` mode), `gpu-dumb-mode = yes`, and `d3d11-sync-interval = 1`
    - Confirm `Video display: (0, 0) <W>x<H> -> (0, 0) <W>x<H>` (1:1 pixel exact, zero borders)
-   - **Critical Intel GPU guard**: NEVER force `--hwdec=vulkan` on Intel Windows GPUs, as Intel's Windows Vulkan Video driver outputs all-zero YUV (solid green screen) for HEVC RExt 4:4:4. Default `auto` mode automatically selects `hevc_qsv` (`async_depth=1`) on Intel GPUs.
+   - **Critical Intel GPU guard**: NEVER force `--hwdec=vulkan` on Intel Windows GPUs, as Intel's Windows Vulkan Video driver outputs all-zero YUV (solid green screen) for HEVC RExt 4:4:4. Default `auto` mode uses 4-thread slice CPU decoding (`~2.5 ms/frame`) on Intel/AMD GPUs and `nvdec` on NVIDIA.
+   - **Wi-Fi smoothness check**: Run `chromabridge doctor` on Mac and inspect item `6. Wi-Fi / macOS AWDL jitter check`; if `awdl0` causes `>45 ms` periodic gateway spikes, advise setting the 5 GHz router to channel `149`/`44`, using USB-C Ethernet, or testing `sudo ifconfig awdl0 down`.
 
 4. Verify switching back & forth:
    ```bash

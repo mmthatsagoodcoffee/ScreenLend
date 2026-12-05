@@ -32,10 +32,10 @@ Many developers keep both an **Apple Silicon MacBook** (where base M-series mode
 
 ## Highlights
 
-- **Native `179 KB` macOS Sender, Zero Dependencies** — Pure Swift using Apple's `CGVirtualDisplay`, `CGDisplayStream`, `IOSurface`, and `VideoToolbox`. No third-party runtime, no WebUI, no pairing PINs, and no resident background daemon when turned off.
+- **Native `~200 KB` macOS Sender, Zero Dependencies** — Pure Swift using Apple's `CGVirtualDisplay`, `CGDisplayStream`, `IOSurface`, and `VideoToolbox`. No third-party runtime, no WebUI, no pairing PINs, and no resident background daemon when turned off.
 - **Full Chroma (`4:4:4`) End-to-End** — Preserves full per-pixel chroma resolution (`1920×1080` chroma on a `1920×1080` display, rather than quarter-resolution `4:2:0` chroma), keeping syntax highlighting, thin fonts, and dark themes crisp.
-- **Low-Latency Pipeline** — Zero B-frames (`AllowFrameReordering=false`), `MaxFrameDelayCount=1`, an HEVC Access Unit Delimiter (AUD) appended to every frame for immediate parser flush, `swapchain-depth=1`, and tight TCP backpressure dropping.
-- **Smart Windows GPU Decoder Selection** — Automatically picks the best 4:4:4 decoder per GPU (`hevc_qsv` via Intel oneVPL on Intel GPUs, `nvdec` on NVIDIA GPUs, or zero-frame-delay slice-threaded CPU decoding elsewhere), with manual override via `--decoder`.
+- **Smooth, Low-Latency Pipeline** — Zero B-frames (`AllowFrameReordering=false`), zero-drop VSync capture (`minimumFrameTime=0`), `PrioritizeEncodingSpeedOverQuality`, HEVC AUD immediate parser flush, single-pass D3D11 rendering (`--gpu-dumb-mode=yes`), and VSync flip-model frame pacing (`d3d11-sync-interval=1`).
+- **Smart Windows Decoder Selection** — Automatically picks the fastest, most reliable 4:4:4 decoder (`nvdec` on NVIDIA GPUs, or 4-thread zero-frame-delay HEVC WPP slice CPU decoding at `~2.5 ms/frame` on Intel/AMD/generic GPUs), with manual override via `--decoder` (including Intel oneVPL `qsv`).
 - **AI-Agent Deploy Ready** — Ships with a structured [AI Auto-Deploy Runbook](docs/AGENT_DEPLOY.md) so Claude Code, Codex, Antigravity, Cursor, or Gemini CLI can deploy and verify both machines automatically.
 
 ---
@@ -50,7 +50,7 @@ ChromaBridge is purpose-built for a narrow workflow: **using a LAN Windows PC mo
 | **Chroma Subsampling (1080p)** | **Native `YUV 4:4:4`** (`HEVC RExt`, HW) | `YUV 4:2:0` on macOS host *(1)* | Native RGB over USB | Varies (RGB or lossy WebRTC/JPEG) |
 | **Static Screen Overhead** | **Event-driven (`0.0%` Mac CPU, `~0.14 Mbps`)** | Continuous frame streaming | Continuous USB/CPU driver | Moderate–high polling/encoding |
 | **Extra Hardware / Cables** | **None** (uses existing LAN) | None | Dock (USD 50–200) + cables | None |
-| **Mac Footprint & Setup** | **179 KB native Swift**, zero deps, no pairing | Virtual display app + Sunshine + WebUI pairing | Kernel/System Extension driver | Host app + browser/client |
+| **Mac Footprint & Setup** | **~200 KB native Swift**, zero deps, no pairing | Virtual display app + Sunshine + WebUI pairing | Kernel/System Extension driver | Host app + browser/client |
 | **1-Second Switch to Native Windows** | **Built-in CLI (`chromabridge mac/win`)** + Deskflow hook | Manual disconnect / scripting | Unplug cable or switch monitor input | Close/minimize browser window |
 | **Audio / Gamepad / HDR / WAN** | Not included *(display-only by design)* | **Full support** | Audio via dock (no WAN) | Varies |
 | **Windows / Linux Host Support** | macOS Apple Silicon host only | **Windows, Linux & macOS hosts** | **Cross-platform** | **Cross-platform** |
@@ -185,7 +185,7 @@ chromabridge doctor   # Probe VideoToolbox HEVC 4:4:4 hardware support & SSH
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
-│ macOS (Apple Silicon) — ChromaBridgeSender.app (179 KB Native Swift)    │
+│ macOS (Apple Silicon) — ChromaBridgeSender (~200 KB Native Swift)       │
 │                                                                         │
 │  CGVirtualDisplay (1920×1080@60Hz, sRGB / BT.709)                       │
 │        │  Event-driven dirty rects (0 fps when static)                  │

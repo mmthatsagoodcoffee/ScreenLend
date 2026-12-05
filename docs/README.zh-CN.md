@@ -32,10 +32,10 @@
 
 ## 核心特点
 
-- **179 KB 原生 Swift 服务端，零第三方依赖**：直接基于 Apple `CGVirtualDisplay`、`CGDisplayStream`、`IOSurface` 与 `VideoToolbox` 构建，免 WebUI、免配对 PIN，关闭后零后台常驻。
+- **约 200 KB 原生 Swift 服务端，零第三方依赖**：直接基于 Apple `CGVirtualDisplay`、`CGDisplayStream`、`IOSurface` 与 `VideoToolbox` 构建，免 WebUI、免配对 PIN，关闭后零后台常驻。
 - **端到端全色度 `4:4:4`**：避免 4:2:0 色度二次抽样，确保 `1920×1080` 显示器每个像素都拥有完整的色度信息。
-- **低延迟实时管线**：禁用 B 帧（`AllowFrameReordering=false`）、`MaxFrameDelayCount=1`、每帧末尾附带 HEVC AUD 立即冲刷解析器、`swapchain-depth=1`、以及紧缓冲丢帧防延迟累积。
-- **Windows 多显卡自适应解码**：默认 `--decoder auto` 自动匹配当前显卡（Intel 走 oneVPL `hevc_qsv async_depth=1`，NVIDIA 走 `nvdec`，其余显卡走 4 线程 slice 零帧延迟软解），也支持手动指定。
+- **低延迟丝滑稳帧管线**：禁用 B 帧（`AllowFrameReordering=false`）、零误丢帧 VSync 采集（`minimumFrameTime=0`）、每帧末尾附带 HEVC AUD 立即冲刷、Windows 单 Pass D3D11 渲染（`--gpu-dumb-mode=yes`）与 VSync 帧节奏对齐（`d3d11-sync-interval=1`）。
+- **Windows 自适应极速解码**：默认 `--decoder auto` 自动选择最优解码器（NVIDIA 走 `nvdec`，Intel/AMD 及其他主机默认走 4 线程 HEVC WPP slice 零帧延迟解码，约 `2.5 ms/帧` 且免疫驱动色偏；亦支持 `--decoder=qsv` 手动指定 Intel oneVPL 硬解）。
 - **支持 AI Agent 全自动部署**：内置结构化 [AI 自动部署手册](AGENT_DEPLOY.md)，可直接交给 Claude Code / Codex / Antigravity / Cursor / Gemini CLI 完成双端自动安装与验证。
 
 ---
@@ -50,7 +50,7 @@ ChromaBridge 刻意聚焦在一个高频细分场景：**把局域网内的 Wind
 | **色度格式（1080p）** | **原生 `YUV 4:4:4`**（`HEVC RExt` 硬编） | macOS 主机端当前协商为 `4:2:0` *(1)* | USB 原生 RGB | 视协议而定（RGB 或有损 WebRTC/JPEG） |
 | **静屏办公开销** | **事件驱动（Mac CPU `0.0%`，`~0.14 Mbps`）** | 持续推流 | 持续 USB/CPU 驱动编码 | 中高轮询/编码开销 |
 | **硬件成本与接线** | **0 元、零额外线材**（复用局域网） | 0 元 | 需买拓展坞（¥300–¥1200）+ 线材 | 0 元 |
-| **Mac 端体积与部署** | **179 KB 原生 Swift**、零依赖、免配对 | 需虚拟屏软件 + Sunshine + WebUI 配对 | 需常驻系统驱动 | 客户端 / 浏览器 |
+| **Mac 端体积与部署** | **~200 KB 原生 Swift**、零依赖、免配对 | 需虚拟屏软件 + Sunshine + WebUI 配对 | 需常驻系统驱动 | 客户端 / 浏览器 |
 | **1 秒切回原生 Windows** | **内置一键 CLI（`chromabridge mac/win`）** + 联动 Deskflow | 需手动断开或自写脚本 | 需拔线或手动切显示器信号源 | 手动关/切窗口 |
 | **音频 / 手柄 / HDR / 跨公网** | 不包含（专注纯显示） | **全面支持** | 支持音频（仅本地） | 部分支持 |
 | **主机端平台覆盖** | 仅 Apple Silicon macOS | **Windows / Linux / macOS 全平台** | **全平台** | **全平台** |
