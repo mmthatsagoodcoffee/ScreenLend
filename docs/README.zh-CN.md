@@ -25,7 +25,7 @@
 **ChromaBridge** 复用你现有的局域网，在不增加拓展坞或额外线材的前提下，把 Windows 显示器变成 Mac 的扩展副屏：
 
 - **原生真 `YUV 4:4:4` 全色度清晰度** — 直接调用 Apple Silicon `VideoToolbox` 硬件 `HEVC_Main444_AutoLevel`（`yuv444p`，Rec. 709）编码，保持点对点 `1:1` 像素色度，代码、细体字和深色主题清晰锐利。
-- **静屏近乎零损耗** — 采用事件驱动零拷贝 `CGDisplayStream`（`IOSurface`），仅在画面或鼠标实际变化时才编码发帧（阅读静态文档/代码时 Mac CPU `0.0%`、局域网带宽仅 `~0.14 Mbps`）。
+- **静屏近乎零损耗** — 采用事件驱动零拷贝 `CGDisplayStream`（`IOSurface`），仅在画面或鼠标实际变化时才编码发帧（阅读静态文档/代码时 Mac CPU `0.0%`、Windows CPU `0.06%`、局域网带宽仅 `~0.05 Mbps`）。
 - **1 秒无缝切换** — 一条命令在 Mac 扩展副屏（`chromabridge mac`）与 Windows 原生桌面（`chromabridge win`）之间切换，并可选自动联动暂停/恢复 [Deskflow](https://github.com/deskflow/deskflow)。
 
 ---
@@ -48,7 +48,7 @@ ChromaBridge 刻意聚焦在一个高频细分场景：**把局域网内的 Wind
 | --- | --- | --- | --- | --- |
 | **核心定位** | Mac → Windows 专职办公/写代码副屏 | 通用游戏串流与远程桌面 | 硬件多屏扩展 | 跨平台屏幕查看/投屏 |
 | **色度格式（1080p）** | **原生 `YUV 4:4:4`**（`HEVC RExt` 硬编） | macOS 主机端当前协商为 `4:2:0` *(1)* | USB 原生 RGB | 视协议而定（RGB 或有损 WebRTC/JPEG） |
-| **静屏办公开销** | **事件驱动（Mac CPU `0.0%`，`~0.14 Mbps`）** | 持续推流 | 持续 USB/CPU 驱动编码 | 中高轮询/编码开销 |
+| **静屏办公开销** | **事件驱动（Mac `0.0%` / Win `0.06%` CPU，`~0.05 Mbps`）** | 持续推流 | 持续 USB/CPU 驱动编码 | 中高轮询/编码开销 |
 | **硬件成本与接线** | **0 元、零额外线材**（复用局域网） | 0 元 | 需买拓展坞（¥300–¥1200）+ 线材 | 0 元 |
 | **Mac 端体积与部署** | **~200 KB 原生 Swift**、零依赖、免配对 | 需虚拟屏软件 + Sunshine + WebUI 配对 | 需常驻系统驱动 | 客户端 / 浏览器 |
 | **1 秒切回原生 Windows** | **内置一键 CLI（`chromabridge mac/win`）** + 联动 Deskflow | 需手动断开或自写脚本 | 需拔线或手动切显示器信号源 | 手动关/切窗口 |
@@ -61,14 +61,17 @@ ChromaBridge 刻意聚焦在一个高频细分场景：**把局域网内的 Wind
 
 ## 实测数据
 
-测试环境：**MacBook Pro (Apple M1 8 核 16 GB)** → 5 GHz 办公室 Wi-Fi（RTT ~3 ms）→ **Windows 11 Pro (Intel UHD Graphics 730, `1920×1080`)**：
+测试环境：**MacBook Pro (Apple M1 8 核 16 GB)** → 5 GHz 局域网 → **Windows 11 Pro（16 线程，Intel UHD Graphics 730，`1920×1080 @ 75 Hz`，真 `HEVC 4:4:4`）**：
 
-| 指标 | 实测结果 |
-| --- | --- |
-| **码流规格（`ffprobe` 核验）** | `hevc (Rext)`, `pix_fmt=yuv444p`, `1920×1080 @ 60 Hz`, `has_b_frames=0`, `bt709`, `HW=1` |
-| **Mac 端 — 静屏 / 阅读态** | **`0.0%` CPU**，`36 MB` 内存，**`0.14–1.5 Mbps`** 带宽，`0` 丢帧 |
-| **Mac 端 — 60 fps 动屏态** | 单核 `~3–7%`（8 核总 CPU <1%），动态突发至目标码率（默认 `20 Mbps`） |
-| **Windows 端（Intel UHD 730）** | `hevc_qsv`（`async_depth=1` → `1920×1080 vuyx`），**16 核总 CPU `~0.6%`**，核显解码 `~5%`，`0.3 s` 冷启动出图 |
+| 组件 | 静屏办公 / 读代码 *（日常 90% 时间）* | 75 Hz 连续高速拖大窗 | 切回 Windows 停泊态（`⌘⌥⇧W`） |
+| --- | --- | --- | --- |
+| **Mac 服务端**（`ChromaBridgeSender`） | **`0.0%` CPU** · `32 MB` 内存 | **`~1.5%` CPU** · `33 MB` 内存 · **`6.0 ms`** 硬编 | **`0.0%` CPU** *（保留全部窗口）* |
+| **Mac 菜单栏**（`ChromaBridge`） | **`0.0–0.1%` CPU** · `39 MB` 内存 | **`0.0%` CPU** · `39 MB` 内存 | **`0.0%` CPU** · `39 MB` 内存 |
+| **Windows 接收端**（`mpv` + 守护进程） | **`0.06%` CPU** · `108 MB` 内存 | **`~5.0%` CPU**（解码 `2.5 ms`）· **核显 `9.8%`**（单 Pass 渲染 `3.0 ms`） | **已退出（`0%` CPU · `0 MB`）** |
+| **局域网带宽** | **`~0.05 Mbps`**（约 6 KB/s） | **`8–12 Mbps`**（占千兆内网 ~1%） | **`0 Mbps`** |
+
+- **码流核验（`ffprobe`）**：`hevc (Rext)`、`pix_fmt=yuv444p`、`1920×1080 @ 75 Hz`、`has_b_frames=0`、`bt709`、`HW=1`，首帧出图约 `0.08 s`。
+- **全链路单帧耗时拆解**：M1 硬件 4:4:4 编码 `6.0 ms` → 局域网传输 `~4 ms` → 4 线程 WPP 解码 `2.5 ms` → 单 Pass D3D11 VSync 渲染 `3.0 ms`。
 
 ---
 

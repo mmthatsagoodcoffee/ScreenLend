@@ -25,7 +25,7 @@ Many developers keep both an **Apple Silicon MacBook** (where base M-series mode
 **ChromaBridge** bridges that monitor over your existing local network with zero extra cables or dongles:
 
 - **True `YUV 4:4:4` text fidelity** — Direct Apple Silicon `VideoToolbox` hardware `HEVC_Main444_AutoLevel` (`yuv444p`, Rec. 709) encoding for crisp 1:1 code and UI rendering.
-- **Near-zero idle overhead** — Event-driven zero-copy `CGDisplayStream` (`IOSurface`) capture sends frames only when pixels or the cursor actually change (`0.0%` Mac CPU and `~0.14 Mbps` LAN bandwidth while reading static code).
+- **Near-zero idle overhead** — Event-driven zero-copy `CGDisplayStream` (`IOSurface`) capture sends frames only when pixels or the cursor actually change (`0.0%` Mac CPU, `0.06%` Windows CPU, and `~0.05 Mbps` LAN bandwidth while reading static code).
 - **1-second mode switching** — Switch seamlessly between a Mac extended display (`chromabridge mac`) and your native Windows desktop (`chromabridge win`), with optional automatic [Deskflow](https://github.com/deskflow/deskflow) pause/resume.
 
 ---
@@ -48,7 +48,7 @@ ChromaBridge is purpose-built for a narrow workflow: **using a LAN Windows PC mo
 | --- | --- | --- | --- | --- |
 | **Primary Focus** | Dedicated Mac → Windows coding/office display | General-purpose game & remote streaming | Hardware multi-monitor expansion | Cross-platform screen viewing |
 | **Chroma Subsampling (1080p)** | **Native `YUV 4:4:4`** (`HEVC RExt`, HW) | `YUV 4:2:0` on macOS host *(1)* | Native RGB over USB | Varies (RGB or lossy WebRTC/JPEG) |
-| **Static Screen Overhead** | **Event-driven (`0.0%` Mac CPU, `~0.14 Mbps`)** | Continuous frame streaming | Continuous USB/CPU driver | Moderate–high polling/encoding |
+| **Static Screen Overhead** | **Event-driven (`0.0%` Mac / `0.06%` Win CPU, `~0.05 Mbps`)** | Continuous frame streaming | Continuous USB/CPU driver | Moderate–high polling/encoding |
 | **Extra Hardware / Cables** | **None** (uses existing LAN) | None | Dock (USD 50–200) + cables | None |
 | **Mac Footprint & Setup** | **~200 KB native Swift**, zero deps, no pairing | Virtual display app + Sunshine + WebUI pairing | Kernel/System Extension driver | Host app + browser/client |
 | **1-Second Switch to Native Windows** | **Built-in CLI (`chromabridge mac/win`)** + Deskflow hook | Manual disconnect / scripting | Unplug cable or switch monitor input | Close/minimize browser window |
@@ -61,14 +61,17 @@ ChromaBridge is purpose-built for a narrow workflow: **using a LAN Windows PC mo
 
 ## Measured Performance
 
-Measured on **MacBook Pro (Apple M1, 8-core, 16 GB)** → 5 GHz Office Wi-Fi (~3 ms RTT) → **Windows 11 Pro (Intel UHD Graphics 730, `1920×1080`)**:
+Measured on **MacBook Pro (Apple M1, 8-core, 16 GB)** → 5 GHz LAN → **Windows 11 Pro (16 logical cores, Intel UHD Graphics 730, `1920×1080 @ 75 Hz`, true `HEVC 4:4:4`)**:
 
-| Metric | Measured Result |
-| --- | --- |
-| **Verified Bitstream (`ffprobe`)** | `hevc (Rext)`, `pix_fmt=yuv444p`, `1920×1080 @ 60 Hz`, `has_b_frames=0`, `bt709`, `HW=1` |
-| **Mac Sender — Static / Reading** | **`0.0%` CPU**, `36 MB` RAM, **`0.14–1.5 Mbps`** LAN, `0` dropped frames |
-| **Mac Sender — Active 60 fps Motion** | `~3–7%` single-core (<1% total 8-core M1), bursts up to configured bitrate (`20 Mbps` default) |
-| **Windows Receiver (Intel UHD 730)** | `hevc_qsv` (`async_depth=1` → `1920×1080 vuyx`), **`~0.6%` total CPU** (16 threads), `~5%` GPU VideoDecode, `0.3 s` cold start |
+| Component | Static Coding / Reading *(90% of workday)* | 75 Hz Continuous Large-Window Drag | Parked / Windows Mode (`⌘⌥⇧W`) |
+| --- | --- | --- | --- |
+| **Mac Sender** (`ChromaBridgeSender`) | **`0.0%` CPU** · `32 MB` RAM | **`~1.5%` CPU** · `33 MB` RAM · **`6.0 ms`** HW encode | **`0.0%` CPU** *(windows preserved)* |
+| **Mac Menu Bar** (`ChromaBridge`) | **`0.0–0.1%` CPU** · `39 MB` RAM | **`0.0%` CPU** · `39 MB` RAM | **`0.0%` CPU** · `39 MB` RAM |
+| **Windows Receiver** (`mpv` + supervisor) | **`0.06%` CPU** · `108 MB` RAM | **`~5.0%` CPU** (`2.5 ms` decode) · **`9.8%` iGPU** (`3.0 ms` 1-pass render) | **Exited (`0%` CPU · `0 MB`)** |
+| **LAN Bandwidth** | **`~0.05 Mbps`** (~6 KB/s) | **`8–12 Mbps`** (~1% of gigabit LAN) | **`0 Mbps`** |
+
+- **Verified bitstream (`ffprobe`)**: `hevc (Rext)`, `pix_fmt=yuv444p`, `1920×1080 @ 75 Hz`, `has_b_frames=0`, `bt709`, `HW=1`, `~0.08 s` first-frame start.
+- **Per-stage active pipeline**: `6.0 ms` M1 HW 4:4:4 encode → `~4 ms` LAN → `2.5 ms` 4-thread WPP decode → `3.0 ms` single-pass D3D11 VSync present.
 
 ---
 
