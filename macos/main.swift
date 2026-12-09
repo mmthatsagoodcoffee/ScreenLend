@@ -12,6 +12,9 @@ struct Config {
     var displayName = "ScreenLend"
     var keyFile = Pairing.defaultPath
     var stateFile = "\(NSHomeDirectory())/.cache/screenlend/state"
+    var monitorsFile = "\(NSHomeDirectory())/.cache/screenlend/monitors"
+    var controlFile = "\(NSHomeDirectory())/.cache/screenlend/control"
+    var mirror = false
 
     static func parse() -> Config {
         var c = Config()
@@ -35,6 +38,9 @@ struct Config {
             case "--name":       if let v = nextVal() { c.displayName = v }
             case "--state-file": if let v = nextVal() { c.stateFile = v }
             case "--key-file":   if let v = nextVal() { c.keyFile = v }
+            case "--mirror":     if let v = nextVal() { c.mirror = (v == "1" || v == "true") }
+            case "--monitors-file": if let v = nextVal() { c.monitorsFile = v }
+            case "--control-file":  if let v = nextVal() { c.controlFile = v }
             case "--help", "-h":
                 print("""
                 ScreenLendSender: virtual display streamed as encrypted HEVC 4:4:4
@@ -47,11 +53,15 @@ struct Config {
                   --port <port>      TCP port (default: 48100)
                   --hidpi <0|1>      Enable 2x HiDPI backing store (default: 0)
                   --name <string>    Virtual display name (default: "ScreenLend")
+                  --mirror <0|1>     Mirror the Mac's main display instead of extending it (default: 0)
+                  --monitors-file <path>  Where the connected PC's monitor list is written
+                  --control-file <path>   Commands read on SIGHUP: "mirror=0|1" or "show=<PC monitor index>"
                   --key-file <path>  Pairing code file (default: ~/.config/screenlend/pairing.code,
                                      created on first run). Only a PC holding this code can connect.
                 Signals:
                   SIGUSR1            Park virtual display (preserve windows, pause capture -> 0% CPU)
                   SIGUSR2            Unpark virtual display and resume capture
+                  SIGHUP             Read and apply the control file
                   SIGTERM / SIGINT   Stop cleanly and remove virtual display
                 """)
                 exit(0)
@@ -98,6 +108,76 @@ final class AppRunner {
         try? FileManager.default.removeItem(atPath: config.stateFile)
     }
 
+    /// The connected PC's monitors, for the menu bar app: "current=<index or ->", then one
+    /// "width<TAB>height<TAB>primary 0|1<TAB>name" line per monitor.
+    private func writeMonitors(_ list: PCMonitorList?) {
+        guard let list = list else {
+            try? FileManager.default.removeItem(atPath: config.monitorsFile)
+            return
+        }
+        var out = "current=\(list.current.map(String.init) ?? "-")\n"
+        for m in list.monitors {
+            let name = String(m.name.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F })
+            out += "\(m.width)\t\(m.height)\t\(m.primary ? 1 : 0)\t\(name)\n"
+        }
+        try? out.write(toFile: config.monitorsFile, atomically: true, encoding: .utf8)
+    }
+
+    private func makeCapture() -> DisplayCapture {
+        // While mirroring, the main display is the one that is composited; the virtual display only repeats it.
+        let source = vdisp.isMirroring ? CGMainDisplayID() : vdisp.displayID
+        return DisplayCapture(
+            displayID: source,
+            width: vdisp.pixelWidth,
+            height: vdisp.pixelHeight,
+            fps: config.fps
+        ) { [weak self] pixelBuffer in
+            guard let self = self, !self.isParked else { return }
+            self.captureTimeLock.lock()
+            self.lastRealFrameTime = CFAbsoluteTimeGetCurrent()
+            self.captureTimeLock.unlock()
+            guard self.server.hasClient() else { return }
+            self.encoder.encode(pixelBuffer: pixelBuffer)
+        }
+    }
+
+    func setMirror(_ on: Bool) {
+        guard on != vdisp.isMirroring else { return }
+        capture?.stop()
+        vdisp.setMirroring(on)
+        // Give WindowServer a moment to settle the new arrangement before capture attaches.
+        usleep(500_000)
+        if !on && isParked { vdisp.park() }
+        capture = makeCapture()
+        if !isParked {
+            encoder?.requestKeyFrame()
+            do { try capture.start() } catch {
+                fputs("[main] capture restart error: \(error.localizedDescription)\n", stderr)
+            }
+        }
+        print("MIRROR=\(vdisp.isMirroring ? 1 : 0)")
+        fflush(stdout)
+    }
+
+    /// Commands from the menu bar app, one "key=value" per line.
+    func applyControlFile() {
+        guard let raw = try? String(contentsOfFile: config.controlFile, encoding: .utf8) else { return }
+        try? FileManager.default.removeItem(atPath: config.controlFile)
+        for line in raw.split(separator: "\n") {
+            let parts = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count == 2 else { continue }
+            switch parts[0] {
+            case "mirror": setMirror(parts[1] == "1")
+            case "show":
+                if let n = Int(parts[1]) {
+                    fputs("[main] asking the PC to show on monitor \(n)\n", stderr)
+                    server?.sendShow(monitor: n)
+                }
+            default: break
+            }
+        }
+    }
+
     func start() throws {
         let hasPerm = CGPreflightScreenCaptureAccess()
         print("SCREEN_CAPTURE_ACCESS=\(hasPerm ? 1 : 0)")
@@ -110,12 +190,20 @@ final class AppRunner {
 
         // Allow WindowServer to register the new virtual display before capture attaches
         usleep(700_000)
+        if config.mirror {
+            vdisp.setMirroring(true)
+            usleep(500_000)
+        }
+        print("MIRROR=\(vdisp.isMirroring ? 1 : 0)")
+        writeMonitors(nil)
 
         let pairingCode = try Pairing.loadOrCreate(path: config.keyFile)
         print("PAIRING_FILE=\(config.keyFile)")
         fflush(stdout)
 
-        server = StreamServer(bindHost: config.bindHost, port: config.port, pairingKey: Pairing.key(fromCode: pairingCode)) { [weak self] in
+        server = StreamServer(bindHost: config.bindHost, port: config.port, pairingKey: Pairing.key(fromCode: pairingCode), onMonitors: { [weak self] list in
+            self?.writeMonitors(list)
+        }) { [weak self] in
             guard let self = self, !self.isParked else { return }
             self.encoder.requestKeyFrame()
             if let pb = self.capture.latestPixelBuffer() {
@@ -148,19 +236,7 @@ final class AppRunner {
         print("LISTENING=\(config.bindHost):\(config.port)")
         fflush(stdout)
 
-        capture = DisplayCapture(
-            displayID: vdisp.displayID,
-            width: vdisp.pixelWidth,
-            height: vdisp.pixelHeight,
-            fps: config.fps
-        ) { [weak self] pixelBuffer in
-            guard let self = self, !self.isParked else { return }
-            self.captureTimeLock.lock()
-            self.lastRealFrameTime = CFAbsoluteTimeGetCurrent()
-            self.captureTimeLock.unlock()
-            guard self.server.hasClient() else { return }
-            self.encoder.encode(pixelBuffer: pixelBuffer)
-        }
+        capture = makeCapture()
         try capture.start()
         writeState("active")
         print("CAPTURE=CGDisplayStream(EventDrivenZeroCopy) READY=1")
@@ -232,6 +308,7 @@ final class AppRunner {
         encoder?.stop()
         vdisp.stop()
         removeState()
+        writeMonitors(nil)
     }
 }
 
@@ -255,6 +332,11 @@ let sigUsr2 = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)
 signal(SIGUSR2, SIG_IGN)
 sigUsr2.setEventHandler { runner.unpark() }
 sigUsr2.resume()
+
+let sigHup = DispatchSource.makeSignalSource(signal: SIGHUP, queue: .main)
+signal(SIGHUP, SIG_IGN)
+sigHup.setEventHandler { runner.applyControlFile() }
+sigHup.resume()
 
 let sigTerm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
 signal(SIGTERM, SIG_IGN)

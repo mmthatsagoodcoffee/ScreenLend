@@ -37,4 +37,5 @@ jobs:
           /tmp/wire_test "$CODE" 48113 5 &
           sleep 2
           /tmp/venv/bin/python tests/wire_test_client.py --code ZZZZZ-FGHJK-LMNPQ-RSTUV-WXYZ2 --port 48113 --expect-reject
+          /tmp/venv/bin/python tests/wire_test_client.py --code "$CODE" --port 48113 --old-version
           pkill -x wire_test || true

@@ -67,12 +67,20 @@ enum Pairing {
     }
 }
 
-/// Server side of the handshake and the per-connection record cipher.
+/// Server side of the handshake and the per-connection record ciphers (protocol v2).
 enum Wire {
-    static let magic = Data("SLP1".utf8)
-    static let serverLabel = Data("ScreenLend v1 server".utf8)
-    static let clientLabel = Data("ScreenLend v1 client".utf8)
-    static let streamLabel = Data("ScreenLend v1 stream".utf8)
+    static let magic = Data("SLP2".utf8)
+    static let serverLabel = Data("ScreenLend v2 server".utf8)
+    static let clientLabel = Data("ScreenLend v2 client".utf8)
+    static let macToPcLabel = Data("ScreenLend v2 mac to pc".utf8)
+    static let pcToMacLabel = Data("ScreenLend v2 pc to mac".utf8)
+
+    /// Record types: the first plaintext byte of every record.
+    static let typeVideo: UInt8 = 0x01
+    static let typeShow: UInt8 = 0x02
+    static let typeMonitors: UInt8 = 0x10
+
+    static let maxPcRecord = 4096
 
     static func randomNonce() -> Data {
         var bytes = [UInt8](repeating: 0, count: 32)
@@ -89,33 +97,87 @@ enum Wire {
         HMAC<SHA256>.isValidAuthenticationCode(tag, authenticating: clientLabel + clientNonce + serverNonce, using: key)
     }
 
-    static func streamKey(key: SymmetricKey, clientNonce: Data, serverNonce: Data) -> SymmetricKey {
+    /// One key per direction, so the two record counters can never collide under a key.
+    static func directionKey(_ label: Data, key: SymmetricKey, clientNonce: Data, serverNonce: Data) -> SymmetricKey {
         HKDF<SHA256>.deriveKey(inputKeyMaterial: key, salt: clientNonce + serverNonce,
-                               info: streamLabel, outputByteCount: 32)
+                               info: label, outputByteCount: 32)
+    }
+}
+
+/// One monitor of the PC, as reported in a MONITORS record.
+struct PCMonitor: Equatable {
+    var width: Int
+    var height: Int
+    var primary: Bool
+    var name: String
+}
+
+struct PCMonitorList: Equatable {
+    var current: Int?          // index showing the Mac now
+    var monitors: [PCMonitor]
+
+    /// Parses a MONITORS payload (without the type byte); nil if malformed.
+    static func parse(_ d: Data) -> PCMonitorList? {
+        let b = [UInt8](d)
+        guard b.count >= 2 else { return nil }
+        let count = Int(b[1])
+        guard count >= 1, count <= 16 else { return nil }
+        var list: [PCMonitor] = []
+        var i = 2
+        for _ in 0..<count {
+            guard i + 6 <= b.count else { return nil }
+            let w = Int(b[i]) << 8 | Int(b[i + 1]), h = Int(b[i + 2]) << 8 | Int(b[i + 3])
+            let flags = b[i + 4], nameLen = Int(b[i + 5])
+            i += 6
+            guard nameLen <= 64, i + nameLen <= b.count else { return nil }
+            let name = String(decoding: b[i..<(i + nameLen)], as: UTF8.self)
+            i += nameLen
+            list.append(PCMonitor(width: w, height: h, primary: flags & 1 != 0, name: name))
+        }
+        guard i == b.count else { return nil }
+        let cur = Int(b[0])
+        return PCMonitorList(current: cur < count ? cur : nil, monitors: list)
     }
 }
 
 /// AES-256-GCM records: [len u32 BE][ciphertext][tag 16]; nonce = 4 zero bytes + u64 BE counter;
-/// the length prefix is authenticated. Use from one queue only.
+/// the length prefix is authenticated; plaintext = type byte + payload.
+/// One instance per direction. Use each from one queue or thread only.
 final class RecordCipher {
     private let key: SymmetricKey
     private var counter: UInt64 = 0
 
     init(key: SymmetricKey) { self.key = key }
 
-    func seal(_ plain: Data) -> Data? {
-        var lenBE = UInt32(plain.count).bigEndian
-        let header = Data(bytes: &lenBE, count: 4)
+    private func nextNonce() -> AES.GCM.Nonce? {
         var counterBE = counter.bigEndian
         var nonceBytes = Data(count: 4)
         nonceBytes.append(Data(bytes: &counterBE, count: 8))
         counter += 1
-        guard let nonce = try? AES.GCM.Nonce(data: nonceBytes),
+        return try? AES.GCM.Nonce(data: nonceBytes)
+    }
+
+    func seal(type: UInt8, _ payload: Data) -> Data? {
+        var plain = Data(capacity: 1 + payload.count)
+        plain.append(type)
+        plain.append(payload)
+        var lenBE = UInt32(plain.count).bigEndian
+        let header = Data(bytes: &lenBE, count: 4)
+        guard let nonce = nextNonce(),
               let box = try? AES.GCM.seal(plain, using: key, nonce: nonce, authenticating: header) else { return nil }
         var out = Data(capacity: 4 + plain.count + 16)
         out.append(header)
         out.append(box.ciphertext)
         out.append(box.tag)
         return out
+    }
+
+    /// Opens one record given its 4 length bytes and the ciphertext + tag that followed. nil = forged or corrupt.
+    func open(header: Data, body: Data) -> (type: UInt8, payload: Data)? {
+        guard body.count >= 17, let nonce = nextNonce() else { return nil }
+        let ct = body.prefix(body.count - 16), tag = body.suffix(16)
+        guard let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: ct, tag: tag),
+              let plain = try? AES.GCM.open(box, using: key, authenticating: header), let t = plain.first else { return nil }
+        return (t, Data(plain.dropFirst()))
     }
 }
