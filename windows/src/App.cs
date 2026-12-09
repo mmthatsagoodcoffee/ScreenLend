@@ -13,7 +13,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("ScreenLend")]
 [assembly: AssemblyProduct("ScreenLend")]
 [assembly: AssemblyDescription("Lend a PC monitor to a Mac as an extended display")]
-[assembly: AssemblyVersion("0.1.1.0")]
+[assembly: AssemblyVersion("0.2.0.0")]
 
 static class Program
 {
@@ -83,6 +83,13 @@ class Tray : ApplicationContext
     public int ActiveScreen { get; private set; }
     public bool Problem { get; private set; }
     public string StatusLine { get; private set; }
+    public string ProblemLabel { get; private set; }
+
+    public bool StayAvailable
+    {
+        get { return Settings.StayAvailable; }
+        set { Settings.StayAvailable = value; }
+    }
 
     public Tray(bool showPanel)
     {
@@ -103,6 +110,24 @@ class Tray : ApplicationContext
         RefreshState(true);
         tray.Visible = true;
         timer.Start();
+        SystemEvents.DisplaySettingsChanged += delegate
+        {
+            receiver.SendMonitors();
+            if (flyout.Visible) flyout.Invalidate();
+        };
+
+        // Stay available: wait for the Mac from the start, on the monitor used last time.
+        if (Settings.StayAvailable && Settings.Macs.Count > 0)
+        {
+            Screen[] all = Screen.AllScreens;
+            int n = Settings.LastScreen;
+            if (n < 0 || n >= all.Length)
+            {
+                n = 0;
+                for (int i = 0; i < all.Length; i++) if (all[i].Primary) n = i;
+            }
+            Start(n);
+        }
 
         if (showPanel)
         {
@@ -117,12 +142,18 @@ class Tray : ApplicationContext
     {
         int st = receiver.Status;
         bool light = Theme.LightTaskbar();
-        if (st == Receiver.Off) ActiveScreen = -1;
+        // The Mac can move the picture to another monitor, so the receiver knows best.
+        int screen = st == Receiver.Off ? -1 : receiver.ScreenIndex;
+        bool moved = screen != ActiveScreen;
+        ActiveScreen = screen;
+        if (moved && screen >= 0) Settings.LastScreen = screen;
 
         State = st == Receiver.Connected ? Art.Connected : (st == Receiver.Off ? Art.Off : Art.Waiting);
-        Problem = st == Receiver.BadCode;
+        Problem = st == Receiver.BadCode || st == Receiver.VersionMismatch;
+        ProblemLabel = st == Receiver.VersionMismatch ? "Update needed" : "Code mismatch";
         switch (st)
         {
+            case Receiver.VersionMismatch: StatusLine = "ScreenLend on the Mac is a different version"; break;
             case Receiver.Connected: StatusLine = "Connected to " + receiver.ConnectedHost; break;
             case Receiver.Waiting: StatusLine = "Waiting for the Mac…"; break;
             case Receiver.Preparing: StatusLine = "Downloading the video player (first run)…"; break;
@@ -137,6 +168,7 @@ class Tray : ApplicationContext
             tray.ShowBalloonTip(6000, "ScreenLend", err, ToolTipIcon.Warning);
         }
 
+        if (moved && flyout.Visible) flyout.Invalidate();
         if (!force && st == lastStatus && light == lastLight) return;
         lastStatus = st; lastLight = light;
         int sz = Math.Max(16, SystemInformation.SmallIconSize.Width);
@@ -160,6 +192,7 @@ class Tray : ApplicationContext
         shownError = "";
         receiver.Start(targets, screenIndex);
         ActiveScreen = screenIndex;
+        Settings.LastScreen = screenIndex;
         RefreshState(true);
     }
 
@@ -277,6 +310,10 @@ class Tray : ApplicationContext
         auto.Checked = Autostart;
         auto.Click += delegate { Autostart = !Autostart; };
         menu.Items.Add(auto);
+        ToolStripMenuItem stay = new ToolStripMenuItem("Stay available to the Mac");
+        stay.Checked = StayAvailable;
+        stay.Click += delegate { StayAvailable = !StayAvailable; };
+        menu.Items.Add(stay);
         menu.Items.Add(new ToolStripSeparator());
         ToolStripMenuItem off = new ToolStripMenuItem("Take the monitor back");
         off.Enabled = receiver.Status != Receiver.Off;
@@ -322,6 +359,11 @@ static class SelfTest
         }
         if (Pairing.Normalize("abcde-fghjk-lmnpq-rstuv-wxyz2") != "ABCDEFGHJKLMNPQRSTUVWXYZ2") fails++;
         if (Pairing.Normalize("ABCDE-FGHJK-LMNPQ-RSTUV-WXYZ0") != null) fails++;
+        // MONITORS payload: current, count, then width, height, flags, name per monitor
+        byte[] mon = Monitors.Encode(1, new int[] { 2560, 1920 }, new int[] { 1440, 1080 },
+            new bool[] { true, false }, new string[] { "Display 1", "Display 2" });
+        if (ToHex(mon) != "01020a0005a001" + "09446973706c61792031" + "0780043800" + "09446973706c61792032") fails++;
+        if (Monitors.Encode(-1, new int[] { 800 }, new int[] { 600 }, new bool[] { true }, new string[] { "" })[0] != 0xFF) fails++;
         return fails;
     }
 }

@@ -68,7 +68,7 @@ class Flyout : Form
 {
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
 
-    const int HitMac = 200, HitPair = 300, HitAutostart = 301, HitQuit = 302;
+    const int HitMac = 200, HitPair = 300, HitAutostart = 301, HitQuit = 302, HitStay = 303;
     const float Pad = 18, RowH = 36, MonTop = 70, MonH = 100, CardTop = 184;
 
     readonly Tray t;
@@ -107,7 +107,7 @@ class Flyout : Form
     {
         using (Graphics g = CreateGraphics()) s = g.DpiX / 96f;
         macs = Settings.Macs;
-        int rowCount = macs.Count + 2;
+        int rowCount = macs.Count + 3;
         float h = CardTop + rowCount * RowH + 44;
         Size = new Size((int)(348 * s), (int)(h * s));
         Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
@@ -155,6 +155,7 @@ class Flyout : Form
         for (int i = 0; i < macs.Count; i++) { rows.Add(new KeyValuePair<int, RectangleF>(HitMac + i, new RectangleF(x, y, w, RowH * s))); y += RowH * s; }
         rows.Add(new KeyValuePair<int, RectangleF>(HitPair, new RectangleF(x, y, w, RowH * s))); y += RowH * s;
         rows.Add(new KeyValuePair<int, RectangleF>(HitAutostart, new RectangleF(x, y, w, RowH * s))); y += RowH * s;
+        rows.Add(new KeyValuePair<int, RectangleF>(HitStay, new RectangleF(x, y, w, RowH * s))); y += RowH * s;
         cardRect = new RectangleF(x, CardTop * s, w, y - CardTop * s);
         quitRect = new RectangleF(W - Pad * s - 110 * s, y + 10 * s, 110 * s, 22 * s);
     }
@@ -203,7 +204,7 @@ class Flyout : Form
 
             // header
             g.DrawString("ScreenLend", title, textB, (Pad - 3) * s, 14 * s);
-            if (t.Problem) Pill(g, "Code mismatch", small, p.PillBadBg, p.PillBadText, W - Pad * s, 15 * s, s);
+            if (t.Problem) Pill(g, t.ProblemLabel, small, p.PillBadBg, p.PillBadText, W - Pad * s, 15 * s, s);
             else if (state == Art.Connected) Pill(g, "Connected", small, p.PillOkBg, p.PillOkText, W - Pad * s, 15 * s, s);
             else if (state == Art.Waiting) Pill(g, "Waiting", small, p.PillWaitBg, p.PillWaitText, W - Pad * s, 15 * s, s);
             else Pill(g, "Off", small, p.PillOffBg, p.PillOffText, W - Pad * s, 15 * s, s);
@@ -263,11 +264,12 @@ class Flyout : Form
                         g.DrawString("", icons, subB, icon, center);
                         g.DrawString(macs.Count == 0 ? "Pair a Mac" : "Pair another Mac", body, subB, label, midLeft);
                     }
-                    else if (id == HitAutostart)
+                    else if (id == HitAutostart || id == HitStay)
                     {
-                        g.DrawString("", icons, subB, icon, center);
-                        g.DrawString("Start with Windows", body, subB, label, midLeft);
-                        bool on = t.Autostart;
+                        bool stay = id == HitStay;
+                        g.DrawString(stay ? "" : "", icons, subB, icon, center);
+                        g.DrawString(stay ? "Stay available to the Mac" : "Start with Windows", body, subB, label, midLeft);
+                        bool on = stay ? t.StayAvailable : t.Autostart;
                         RectangleF track = new RectangleF(r.Right - 44 * s, r.Y + r.Height / 2 - 9 * s, 32 * s, 18 * s);
                         using (GraphicsPath tp = Art.Rounded(track, 9 * s))
                         using (SolidBrush tb = new SolidBrush(on ? p.Accent : p.ToggleOff)) g.FillPath(tb, tp);
@@ -313,6 +315,7 @@ class Flyout : Form
         if (h < 0) return;
         if (h == HitQuit) { t.Quit(); return; }
         if (h == HitAutostart) { t.Autostart = !t.Autostart; Invalidate(); return; }
+        if (h == HitStay) { t.StayAvailable = !t.StayAvailable; Invalidate(); return; }
         if (h == HitPair) { t.PromptSetup(null); return; }
         if (h >= HitMac) { t.PromptSetup(macs[h - HitMac].Host); return; }
         if (t.State != Art.Off && t.ActiveScreen == h) t.Stop(); else t.Start(h);

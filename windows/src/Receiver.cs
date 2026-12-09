@@ -24,6 +24,57 @@ static class Settings
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ScreenLend");
     static readonly string MacsFile = Path.Combine(Dir, "macs.bin");
     public const int DefaultPort = 48100;
+    static readonly string PrefsFile = Path.Combine(Dir, "prefs.txt");
+
+    // Plain preferences (no secrets): "name=value" lines.
+    static string Pref(string name)
+    {
+        try
+        {
+            foreach (string line in File.ReadAllLines(PrefsFile))
+            {
+                int eq = line.IndexOf('=');
+                if (eq > 0 && line.Substring(0, eq).Trim() == name) return line.Substring(eq + 1).Trim();
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    static void SetPref(string name, string value)
+    {
+        try
+        {
+            List<string> lines = new List<string>();
+            try
+            {
+                foreach (string line in File.ReadAllLines(PrefsFile))
+                {
+                    int eq = line.IndexOf('=');
+                    if (eq > 0 && line.Substring(0, eq).Trim() != name) lines.Add(line);
+                }
+            }
+            catch { }
+            lines.Add(name + "=" + value);
+            Directory.CreateDirectory(Dir);
+            File.WriteAllLines(PrefsFile, lines.ToArray());
+        }
+        catch { }
+    }
+
+    // Keep waiting for the Mac from app start, so the Mac user can pick a monitor with nobody at the PC.
+    public static bool StayAvailable
+    {
+        get { return Pref("stayAvailable") == "1"; }
+        set { SetPref("stayAvailable", value ? "1" : "0"); }
+    }
+
+    // The monitor last lent to the Mac, or -1.
+    public static int LastScreen
+    {
+        get { int n; return int.TryParse(Pref("lastScreen"), out n) ? n : -1; }
+        set { SetPref("lastScreen", value.ToString()); }
+    }
 
     // Paired Macs. Pairing codes are secrets, so the file is encrypted for this Windows user (DPAPI).
     public static List<MacEntry> Macs
@@ -162,6 +213,7 @@ static class Mpv
 }
 
 sealed class BadCodeException : Exception { }
+sealed class VersionMismatchException : Exception { }
 
 sealed class Target
 {
@@ -169,22 +221,71 @@ sealed class Target
     public Target(string host, int port, byte[] key) { Host = host; Port = port; Key = key; }
 }
 
+// Payload of the MONITORS record: the PC's monitors and which one is showing the Mac.
+// Index i is Screen.AllScreens[i], the same number mpv gets as --fs-screen.
+static class Monitors
+{
+    public static byte[] Encode(int current, int[] widths, int[] heights, bool[] primary, string[] names)
+    {
+        int count = Math.Min(widths.Length, 16);
+        MemoryStream ms = new MemoryStream();
+        ms.WriteByte((byte)(current >= 0 && current < count ? current : 0xFF));
+        ms.WriteByte((byte)count);
+        for (int i = 0; i < count; i++)
+        {
+            int w = Math.Max(0, Math.Min(65535, widths[i])), h = Math.Max(0, Math.Min(65535, heights[i]));
+            ms.WriteByte((byte)(w >> 8)); ms.WriteByte((byte)w);
+            ms.WriteByte((byte)(h >> 8)); ms.WriteByte((byte)h);
+            ms.WriteByte((byte)(primary[i] ? 1 : 0));
+            string name = names[i] ?? "";
+            byte[] n = Encoding.UTF8.GetBytes(name);
+            while (n.Length > 64) { name = name.Substring(0, name.Length - 1); n = Encoding.UTF8.GetBytes(name); }
+            ms.WriteByte((byte)n.Length);
+            ms.Write(n, 0, n.Length);
+        }
+        return ms.ToArray();
+    }
+
+    public static int Count { get { return System.Windows.Forms.Screen.AllScreens.Length; } }
+
+    public static byte[] Current(int current)
+    {
+        System.Windows.Forms.Screen[] all = System.Windows.Forms.Screen.AllScreens;
+        int[] w = new int[all.Length], h = new int[all.Length];
+        bool[] primary = new bool[all.Length];
+        string[] names = new string[all.Length];
+        for (int i = 0; i < all.Length; i++)
+        {
+            w[i] = all[i].Bounds.Width; h[i] = all[i].Bounds.Height;
+            primary[i] = all[i].Primary;
+            names[i] = "Display " + (i + 1);
+        }
+        return Encode(current, w, h, primary, names);
+    }
+}
+
 sealed class Receiver
 {
-    public const int Off = 0, Waiting = 1, Connected = 2, BadCode = 3, Preparing = 4;
+    public const int Off = 0, Waiting = 1, Connected = 2, BadCode = 3, Preparing = 4, VersionMismatch = 5;
     public const int UserQuitExitCode = 42;
     const int MaxRecord = 8 << 20;
+    const byte TypeVideo = 0x01, TypeShow = 0x02, TypeMonitors = 0x10;
 
     public volatile int Status = Off;
     public volatile string Error = "";
     public volatile string ConnectedHost = "";
-    public volatile string BadCodeHost = "";
+    public volatile string BadCodeHost = "";  // Mac with the latest pairing or version problem
+    public volatile int ScreenIndex = -1;     // monitor showing the Mac; the Mac can change it (SHOW)
 
     readonly object gate = new object();
+    readonly object sendLock = new object();  // one writer at a time, so counters match wire order
     Thread thread;
     volatile bool stop;
     TcpClient client;
-    Process mpv;
+    volatile Process mpv;
+    NetworkStream sendStream;
+    AesGcm256 sendGcm;
+    ulong sendCounter;
 
     public bool Running { get { Thread t = thread; return t != null && t.IsAlive; } }
 
@@ -194,8 +295,9 @@ sealed class Receiver
         Stop();
         stop = false;
         Error = "";
+        ScreenIndex = screen;
         Status = Waiting;
-        thread = new Thread(delegate() { Run(targets, screen); });
+        thread = new Thread(delegate() { Run(targets); });
         thread.IsBackground = true;
         thread.Name = "ScreenLend.Receiver";
         thread.Start();
@@ -219,11 +321,17 @@ sealed class Receiver
     {
         lock (gate)
         {
-            if (mpv == null) return;
-            try { if (!mpv.HasExited) { mpv.Kill(); mpv.WaitForExit(2000); } } catch { }
-            try { mpv.Dispose(); } catch { }
+            Process p = mpv;
+            if (p == null) return;
             mpv = null;
+            Dispose(p);
         }
+    }
+
+    static void Dispose(Process p)
+    {
+        try { if (!p.HasExited) { p.Kill(); p.WaitForExit(2000); } } catch { }
+        try { p.Dispose(); } catch { }
     }
 
     void Nap(int ms)
@@ -231,18 +339,18 @@ sealed class Receiver
         for (int i = 0; i < ms && !stop; i += 50) Thread.Sleep(50);
     }
 
-    void Run(List<Target> targets, int screen)
+    void Run(List<Target> targets)
     {
         try { Status = Preparing; Mpv.Ensure(); }
         catch (Exception ex) { Error = "Could not get the video player: " + ex.Message; Status = Off; return; }
 
-        List<string> bad = new List<string>();
+        Dictionary<string, int> problems = new Dictionary<string, int>();
         while (!stop)
         {
             foreach (Target t in targets)
             {
                 if (stop) break;
-                Status = bad.Count > 0 ? BadCode : Waiting;
+                Status = Idle(problems);
                 TcpClient c = null;
                 try
                 {
@@ -252,13 +360,15 @@ sealed class Receiver
                     c.NoDelay = true;
                     c.ReceiveTimeout = 5000; c.SendTimeout = 5000;
                     NetworkStream ns = c.GetStream();
-                    byte[] streamKey = Handshake(ns, t.Key);
-                    bad.Remove(t.Host);
+                    byte[] macKey, pcKey;
+                    Handshake(ns, t.Key, out macKey, out pcKey);
+                    problems.Remove(t.Host);
                     ConnectedHost = t.Host;
                     c.ReceiveTimeout = 10000; // the sender sends a keep-alive frame every 2 s
-                    if (Pump(ns, streamKey, screen) == UserQuitExitCode) { Status = Off; return; }
+                    if (Pump(ns, macKey, pcKey) == UserQuitExitCode) { Status = Off; return; }
                 }
-                catch (BadCodeException) { if (!bad.Contains(t.Host)) bad.Add(t.Host); BadCodeHost = t.Host; }
+                catch (BadCodeException) { problems[t.Host] = BadCode; BadCodeHost = t.Host; }
+                catch (VersionMismatchException) { problems[t.Host] = VersionMismatch; BadCodeHost = t.Host; }
                 catch (Exception) { }
                 finally
                 {
@@ -269,10 +379,18 @@ sealed class Receiver
                 }
             }
             if (stop) break;
-            Status = bad.Count > 0 ? BadCode : Waiting;
+            Status = Idle(problems);
             Nap(800);
         }
         Status = Off;
+    }
+
+    int Idle(Dictionary<string, int> problems)
+    {
+        int kind;
+        if (problems.TryGetValue(BadCodeHost, out kind)) return kind;
+        foreach (KeyValuePair<string, int> p in problems) { BadCodeHost = p.Key; return p.Value; }
+        return Waiting;
     }
 
     static TcpClient Connect(string host, int port, int timeoutMs)
@@ -299,43 +417,92 @@ sealed class Receiver
         }
     }
 
-    // See docs/PROTOCOL.md. Both sides prove they hold the pairing key; returns the stream key.
-    static byte[] Handshake(Stream s, byte[] key)
+    // See docs/PROTOCOL.md. Both sides prove they hold the pairing key, then each direction
+    // gets its own key: the Mac encrypts with macKey, this PC with pcKey.
+    static void Handshake(Stream s, byte[] key, out byte[] macKey, out byte[] pcKey)
     {
         byte[] nc = new byte[32];
         using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) rng.GetBytes(nc);
         byte[] hello = new byte[36];
-        Encoding.ASCII.GetBytes("SLP1").CopyTo(hello, 0);
+        Encoding.ASCII.GetBytes("SLP2").CopyTo(hello, 0);
         nc.CopyTo(hello, 4);
         s.Write(hello, 0, hello.Length);
 
+        // A Mac that speaks another protocol version closes without answering.
         byte[] reply = new byte[64];
-        ReadFull(s, reply, 64);
+        try { ReadFull(s, reply, 64); }
+        catch (EndOfStreamException) { throw new VersionMismatchException(); }
+        catch (IOException ex)
+        {
+            SocketException se = ex.InnerException as SocketException;
+            if (se != null && se.SocketErrorCode == SocketError.ConnectionReset) throw new VersionMismatchException();
+            throw;
+        }
         byte[] ns = new byte[32], serverTag = new byte[32];
         Array.Copy(reply, 0, ns, 0, 32);
         Array.Copy(reply, 32, serverTag, 0, 32);
-        byte[] expect = Kdf.Hmac(key, Encoding.ASCII.GetBytes("ScreenLend v1 server"), nc, ns);
+        byte[] expect = Kdf.Hmac(key, Encoding.ASCII.GetBytes("ScreenLend v2 server"), nc, ns);
         if (!Kdf.ConstantTimeEquals(expect, serverTag)) throw new BadCodeException();
 
-        byte[] clientTag = Kdf.Hmac(key, Encoding.ASCII.GetBytes("ScreenLend v1 client"), nc, ns);
+        byte[] clientTag = Kdf.Hmac(key, Encoding.ASCII.GetBytes("ScreenLend v2 client"), nc, ns);
         s.Write(clientTag, 0, clientTag.Length);
 
         byte[] salt = new byte[64];
         nc.CopyTo(salt, 0); ns.CopyTo(salt, 32);
-        return Kdf.Hkdf32(key, salt, Encoding.ASCII.GetBytes("ScreenLend v1 stream"));
+        macKey = Kdf.Hkdf32(key, salt, Encoding.ASCII.GetBytes("ScreenLend v2 mac to pc"));
+        pcKey = Kdf.Hkdf32(key, salt, Encoding.ASCII.GetBytes("ScreenLend v2 pc to mac"));
     }
 
-    // Decrypt records into mpv until either side ends. Returns mpv's exit code, or -1.
-    int Pump(NetworkStream ns, byte[] streamKey, int screen)
+    // Starts mpv on a monitor and makes it the current player. If the user quits it while the
+    // stream is idle, the socket read is unblocked. The handler takes no lock: Process raises
+    // Exited while holding its own lock, and Stop() disposes the process while holding `gate`.
+    Process StartPlayer(int screen)
     {
         Process p = Mpv.Start(screen);
-        lock (gate) { mpv = p; }
-        // If the user quits mpv while the stream is idle, unblock the socket read.
-        // No lock here: Process raises Exited while holding its own lock, and Stop() disposes
-        // the process while holding `gate`, so taking `gate` in this handler deadlocks.
         TcpClient current = client;
-        p.Exited += delegate { if (current != null) try { current.Close(); } catch { } };
+        p.Exited += delegate { if (mpv == p && current != null) try { current.Close(); } catch { } };
+        bool stopped;
+        lock (gate) { stopped = stop; if (!stopped) mpv = p; }
+        if (stopped) { Dispose(p); throw new OperationCanceledException(); }
+        return p;
+    }
+
+    // Tells the Mac which monitors this PC has and which one shows it. Safe from any thread;
+    // does nothing when not connected.
+    public void SendMonitors()
+    {
+        lock (sendLock)
+        {
+            if (sendGcm == null || sendStream == null) return;
+            try
+            {
+                byte[] payload = Monitors.Current(ScreenIndex);
+                byte[] plain = new byte[payload.Length + 1];
+                plain[0] = TypeMonitors;
+                payload.CopyTo(plain, 1);
+                byte[] record = new byte[4 + plain.Length + 16];
+                byte[] header = new byte[] { (byte)(plain.Length >> 24), (byte)(plain.Length >> 16), (byte)(plain.Length >> 8), (byte)plain.Length };
+                byte[] nonce = new byte[12], cipher = new byte[plain.Length], tag = new byte[16];
+                for (int i = 0; i < 8; i++) nonce[4 + i] = (byte)(sendCounter >> (56 - 8 * i));
+                sendCounter++;
+                sendGcm.Encrypt(nonce, header, plain, plain.Length, cipher, tag);
+                header.CopyTo(record, 0);
+                cipher.CopyTo(record, 4);
+                tag.CopyTo(record, 4 + cipher.Length);
+                sendStream.Write(record, 0, record.Length);
+            }
+            catch { } // a dead connection is noticed by the reader
+        }
+    }
+
+    // Decrypt records until either side ends: video goes to mpv, SHOW moves the picture to
+    // another monitor. Returns mpv's exit code, or -1.
+    int Pump(NetworkStream ns, byte[] macKey, byte[] pcKey)
+    {
+        Process p = StartPlayer(ScreenIndex);
         Stream sink = p.StandardInput.BaseStream;
+        lock (sendLock) { sendStream = ns; sendGcm = new AesGcm256(pcKey); sendCounter = 0; }
+        SendMonitors();
         Status = Connected;
 
         byte[] header = new byte[4], tag = new byte[16], nonce = new byte[12];
@@ -343,25 +510,51 @@ sealed class Receiver
         ulong counter = 0;
         try
         {
-            using (AesGcm256 gcm = new AesGcm256(streamKey))
+            using (AesGcm256 gcm = new AesGcm256(macKey))
             {
                 while (!stop)
                 {
                     ReadFull(ns, header, 4);
                     int len = (header[0] << 24) | (header[1] << 16) | (header[2] << 8) | header[3];
-                    if (len <= 0 || len > MaxRecord) throw new InvalidDataException("bad record length");
+                    if (len < 1 || len > MaxRecord) throw new InvalidDataException("bad record length");
                     if (cipher.Length < len) { cipher = new byte[len + len / 4]; plain = new byte[cipher.Length]; }
                     ReadFull(ns, cipher, len);
                     ReadFull(ns, tag, 16);
                     for (int i = 0; i < 8; i++) nonce[4 + i] = (byte)(counter >> (56 - 8 * i));
                     counter++;
                     if (!gcm.Decrypt(nonce, header, cipher, len, tag, plain)) throw new InvalidDataException("record failed authentication");
-                    sink.Write(plain, 0, len);
-                    sink.Flush();
+
+                    if (plain[0] == TypeVideo)
+                    {
+                        sink.Write(plain, 1, len - 1);
+                        sink.Flush();
+                    }
+                    else if (plain[0] == TypeShow && len >= 2)
+                    {
+                        int want = plain[1];
+                        if (want == ScreenIndex || want >= Monitors.Count) continue;
+                        // New player first, then drop the old one. The Mac sends a key frame
+                        // when it gets the MONITORS record, so the new player syncs on that.
+                        Process old = p;
+                        p = StartPlayer(want);
+                        sink = p.StandardInput.BaseStream;
+                        Dispose(old);
+                        ScreenIndex = want;
+                        SendMonitors();
+                    }
+                    // any other type: ignored
                 }
             }
         }
         catch (Exception) { }
+        finally
+        {
+            lock (sendLock)
+            {
+                sendStream = null;
+                if (sendGcm != null) { try { sendGcm.Dispose(); } catch { } sendGcm = null; }
+            }
+        }
         try { if (p.WaitForExit(700)) return p.ExitCode; } catch { }
         return -1;
     }
