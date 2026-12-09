@@ -298,7 +298,13 @@ class Tray : ApplicationContext
         menu.Items.Add(quit);
     }
 
-    public void ShowSettingsMenu(Control at, Point p) { menu.Show(at, p); }
+    // Screen coordinates are resolved before the menu opens: the flyout hides as soon as it
+    // loses focus, and a position relative to a hidden window lands on the wrong monitor.
+    public void ShowSettingsMenu(Control at, Point p)
+    {
+        Point screen = at.PointToScreen(p);
+        menu.Show(screen, ToolStripDropDownDirection.AboveLeft);
+    }
 }
 
 // `ScreenLend.exe --self-test`: checks the crypto against published vectors. Exit code 0 = pass.
