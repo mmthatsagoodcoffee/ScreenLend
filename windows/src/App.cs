@@ -170,23 +170,12 @@ class Tray : ApplicationContext
         RefreshState(true);
     }
 
-    public string FooterText
-    {
-        get
-        {
-            List<MacEntry> macs = Settings.Macs;
-            if (macs.Count == 0) return "Pair with a Mac…";
-            if (macs.Count == 1) return "Mac: " + macs[0].Host;
-            return macs.Count + " Macs paired";
-        }
-    }
+    public string ConnectedHost { get { return receiver.ConnectedHost; } }
+    public string BadCodeHost { get { return receiver.BadCodeHost; } }
 
-    public void FooterClick(Control at, Point p)
+    public void Quit()
     {
-        List<MacEntry> macs = Settings.Macs;
-        if (macs.Count == 0) PromptSetup(null);
-        else if (macs.Count == 1) PromptSetup(macs[0].Host);
-        else menu.Show(at, p);
+        receiver.Stop(); timer.Stop(); tray.Visible = false; tray.Dispose(); ExitThread();
     }
 
     // Add a Mac (editHost == null) or edit/remove one. Address and pairing code are both
@@ -257,7 +246,7 @@ class Tray : ApplicationContext
         }
     }
 
-    bool Autostart
+    public bool Autostart
     {
         get { using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey)) { return k != null && k.GetValue(RunName) != null; } }
         set
@@ -294,16 +283,8 @@ class Tray : ApplicationContext
         off.Click += delegate { Stop(); };
         menu.Items.Add(off);
         ToolStripMenuItem quit = new ToolStripMenuItem("Quit");
-        quit.Click += delegate { receiver.Stop(); timer.Stop(); tray.Visible = false; tray.Dispose(); ExitThread(); };
+        quit.Click += delegate { Quit(); };
         menu.Items.Add(quit);
-    }
-
-    // Screen coordinates are resolved before the menu opens: the flyout hides as soon as it
-    // loses focus, and a position relative to a hidden window lands on the wrong monitor.
-    public void ShowSettingsMenu(Control at, Point p)
-    {
-        Point screen = at.PointToScreen(p);
-        menu.Show(screen, ToolStripDropDownDirection.AboveLeft);
     }
 }
 

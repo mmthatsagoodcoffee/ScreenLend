@@ -1,4 +1,5 @@
-// Flyout panel: the PC's monitors drawn to scale; click one to lend it to the Mac.
+// Flyout panel ("Nacht"): the PC's monitors drawn to scale, click one to lend it to a Mac.
+// Paired Macs and settings live in the panel itself. Follows the Windows light/dark app theme.
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -26,18 +27,56 @@ static class Theme
     public static bool LightApps() { return Flag("AppsUseLightTheme"); }
 }
 
-// ---------------------------------------------------------------------------
-// Flyout: the PC's monitors drawn to scale; click one to hand it to the Mac.
-// ---------------------------------------------------------------------------
+sealed class Palette
+{
+    public Color Bg, Text, Sub, Card, CardBorder, RowHover, Accent, AccentBorder, OnAccent, OnAccentSub;
+    public Color DotOn, DotOff, DotBad, ToggleOff;
+    public Color PillOkBg, PillOkText, PillWaitBg, PillWaitText, PillOffBg, PillOffText, PillBadBg, PillBadText;
+
+    static Color C(int rgb) { return Color.FromArgb(255, (rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255); }
+
+    public static Palette For(bool light)
+    {
+        Palette p = new Palette();
+        if (light)
+        {
+            p.Bg = C(0xF6F7FA); p.Text = C(0x14151A); p.Sub = C(0x666A7A);
+            p.Card = C(0xFFFFFF); p.CardBorder = C(0xE1E3EC); p.RowHover = C(0xF0F1F6);
+            p.Accent = C(0x4F5FF5); p.AccentBorder = C(0x3B49D6); p.OnAccent = C(0xFFFFFF); p.OnAccentSub = C(0xDDE1FF);
+            p.DotOn = C(0x1FA35A); p.DotOff = C(0xC9CCD8); p.DotBad = C(0xD64545); p.ToggleOff = C(0xC9CCD8);
+            p.PillOkBg = C(0xDDF5E4); p.PillOkText = C(0x17683A);
+            p.PillWaitBg = C(0xFBEFD2); p.PillWaitText = C(0x7A5A0C);
+            p.PillOffBg = C(0xE9EAF0); p.PillOffText = C(0x666A7A);
+            p.PillBadBg = C(0xFBE0E0); p.PillBadText = C(0x9B2C2C);
+        }
+        else
+        {
+            p.Bg = C(0x0E0F13); p.Text = C(0xF2F3F7); p.Sub = C(0x8B8FA3);
+            p.Card = C(0x17181E); p.CardBorder = C(0x262833); p.RowHover = C(0x1F2129);
+            p.Accent = C(0x5B6CFF); p.AccentBorder = C(0x8A96FF); p.OnAccent = C(0x0B0F3A); p.OnAccentSub = C(0x1B2270);
+            p.DotOn = C(0x7BE39A); p.DotOff = C(0x3A3D4D); p.DotBad = C(0xF08A8A); p.ToggleOff = C(0x3A3D4D);
+            p.PillOkBg = C(0x1B2A1F); p.PillOkText = C(0x7BE39A);
+            p.PillWaitBg = C(0x2A2416); p.PillWaitText = C(0xF0C36A);
+            p.PillOffBg = C(0x1E2028); p.PillOffText = C(0x8B8FA3);
+            p.PillBadBg = C(0x2E1A1A); p.PillBadText = C(0xF08A8A);
+        }
+        return p;
+    }
+}
+
 class Flyout : Form
 {
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
 
-    const int HoverAddr = 100, HoverGear = 101;
+    const int HitMac = 200, HitPair = 300, HitAutostart = 301, HitQuit = 302;
+    const float Pad = 18, RowH = 36, MonTop = 70, MonH = 100, CardTop = 184;
+
     readonly Tray t;
     float s = 1f;
     readonly List<RectangleF> monRects = new List<RectangleF>();
-    RectangleF addrRect, gearRect;
+    readonly List<KeyValuePair<int, RectangleF>> rows = new List<KeyValuePair<int, RectangleF>>();
+    List<MacEntry> macs = new List<MacEntry>();
+    RectangleF cardRect, quitRect;
     int hover = -1;
     public DateTime HiddenAt = DateTime.MinValue;
 
@@ -67,7 +106,10 @@ class Flyout : Form
     public void ShowNearTray()
     {
         using (Graphics g = CreateGraphics()) s = g.DpiX / 96f;
-        Size = new Size((int)(348 * s), (int)(238 * s));
+        macs = Settings.Macs;
+        int rowCount = macs.Count + 2;
+        float h = CardTop + rowCount * RowH + 44;
+        Size = new Size((int)(348 * s), (int)(h * s));
         Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
         Location = new Point(wa.Right - Width - (int)(12 * s), wa.Bottom - Height - (int)(12 * s));
         t.RefreshState(false);
@@ -90,11 +132,12 @@ class Flyout : Form
         base.OnKeyDown(e);
     }
 
-    void Layout2()
+    void DoLayout()
     {
         monRects.Clear();
-        float W = ClientSize.Width, H = ClientSize.Height;
-        RectangleF area = new RectangleF(16 * s, 66 * s, W - 32 * s, 112 * s);
+        rows.Clear();
+        float W = ClientSize.Width;
+        RectangleF area = new RectangleF(Pad * s, MonTop * s, W - 2 * Pad * s, MonH * s);
         Screen[] all = Screen.AllScreens;
         Rectangle u = all[0].Bounds;
         foreach (Screen sc in all) u = Rectangle.Union(u, sc.Bounds);
@@ -103,102 +146,149 @@ class Flyout : Form
         foreach (Screen sc in all)
         {
             RectangleF r = new RectangleF(ox + (sc.Bounds.X - u.X) * k, oy + (sc.Bounds.Y - u.Y) * k, sc.Bounds.Width * k, sc.Bounds.Height * k);
-            r.Inflate(-3 * s, -3 * s);
+            r.Inflate(-4 * s, -4 * s);
             monRects.Add(r);
         }
-        gearRect = new RectangleF(W - 16 * s - 30 * s, H - 44 * s + 7 * s, 30 * s, 30 * s);
+
+        float y = CardTop * s;
+        float x = Pad * s, w = W - 2 * Pad * s;
+        for (int i = 0; i < macs.Count; i++) { rows.Add(new KeyValuePair<int, RectangleF>(HitMac + i, new RectangleF(x, y, w, RowH * s))); y += RowH * s; }
+        rows.Add(new KeyValuePair<int, RectangleF>(HitPair, new RectangleF(x, y, w, RowH * s))); y += RowH * s;
+        rows.Add(new KeyValuePair<int, RectangleF>(HitAutostart, new RectangleF(x, y, w, RowH * s))); y += RowH * s;
+        cardRect = new RectangleF(x, CardTop * s, w, y - CardTop * s);
+        quitRect = new RectangleF(W - Pad * s - 110 * s, y + 10 * s, 110 * s, 22 * s);
+    }
+
+    static void Pill(Graphics g, string text, Font f, Color bg, Color fg, float right, float top, float s)
+    {
+        SizeF sz = g.MeasureString(text, f);
+        RectangleF r = new RectangleF(right - sz.Width - 14 * s, top, sz.Width + 14 * s, 22 * s);
+        using (GraphicsPath p = Art.Rounded(r, 11 * s))
+        using (SolidBrush b = new SolidBrush(bg)) g.FillPath(b, p);
+        using (SolidBrush b = new SolidBrush(fg))
+        using (StringFormat c = new StringFormat())
+        {
+            c.Alignment = StringAlignment.Center; c.LineAlignment = StringAlignment.Center;
+            g.DrawString(text, f, b, r, c);
+        }
     }
 
     protected override void OnPaint(PaintEventArgs e)
     {
         Graphics g = e.Graphics;
-        bool light = Theme.LightApps();
-        Color bg = light ? Color.FromArgb(249, 249, 249) : Color.FromArgb(32, 32, 32);
-        Color text = light ? Color.FromArgb(27, 27, 27) : Color.White;
-        Color sub = light ? Color.FromArgb(96, 96, 96) : Color.FromArgb(170, 170, 170);
-        Color card = light ? Color.White : Color.FromArgb(43, 43, 43);
-        Color cardHover = light ? Color.FromArgb(238, 243, 255) : Color.FromArgb(52, 58, 74);
-        Color border = light ? Color.FromArgb(214, 214, 214) : Color.FromArgb(62, 62, 62);
-        Color sep = light ? Color.FromArgb(229, 229, 229) : Color.FromArgb(52, 52, 52);
-
-        g.Clear(bg);
+        Palette p = Palette.For(Theme.LightApps());
+        g.Clear(p.Bg);
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-        Layout2();
-        float W = ClientSize.Width, H = ClientSize.Height;
+        DoLayout();
+        float W = ClientSize.Width;
         int state = t.State;
+        string connected = t.ConnectedHost;
 
-        using (Font title = new Font("Segoe UI Semibold", 11.5f))
+        using (Font title = new Font("Segoe UI Semibold", 11f))
         using (Font body = new Font("Segoe UI", 9f))
+        using (Font small = new Font("Segoe UI", 8.25f))
         using (Font monTitle = new Font("Segoe UI Semibold", 10f))
-        using (Font monSub = new Font("Segoe UI", 8f))
-        using (SolidBrush textB = new SolidBrush(text))
-        using (SolidBrush subB = new SolidBrush(sub))
+        using (Font icons = new Font("Segoe MDL2 Assets", 10.5f))
+        using (SolidBrush textB = new SolidBrush(p.Text))
+        using (SolidBrush subB = new SolidBrush(p.Sub))
+        using (StringFormat center = new StringFormat())
+        using (StringFormat midLeft = new StringFormat())
+        using (StringFormat midRight = new StringFormat())
         {
+            center.Alignment = StringAlignment.Center; center.LineAlignment = StringAlignment.Center;
+            midLeft.LineAlignment = StringAlignment.Center; midLeft.Trimming = StringTrimming.EllipsisCharacter; midLeft.FormatFlags = StringFormatFlags.NoWrap;
+            midRight.LineAlignment = StringAlignment.Center; midRight.Alignment = StringAlignment.Far;
+
             // header
-            g.DrawString("ScreenLend", title, textB, 14 * s, 12 * s);
-            Color dot = t.Problem ? Color.FromArgb(232, 72, 72)
-                : (state == Art.Connected ? Color.FromArgb(46, 189, 89) : (state == Art.Waiting ? Color.FromArgb(245, 166, 35) : Color.FromArgb(154, 154, 154)));
-            using (SolidBrush db = new SolidBrush(dot)) g.FillEllipse(db, 17 * s, 43 * s, 8 * s, 8 * s);
-            string status = t.StatusLine;
-            g.DrawString(status, body, subB, 29 * s, 38 * s);
+            g.DrawString("ScreenLend", title, textB, (Pad - 3) * s, 14 * s);
+            if (t.Problem) Pill(g, "Code mismatch", small, p.PillBadBg, p.PillBadText, W - Pad * s, 15 * s, s);
+            else if (state == Art.Connected) Pill(g, "Connected", small, p.PillOkBg, p.PillOkText, W - Pad * s, 15 * s, s);
+            else if (state == Art.Waiting) Pill(g, "Waiting", small, p.PillWaitBg, p.PillWaitText, W - Pad * s, 15 * s, s);
+            else Pill(g, "Off", small, p.PillOffBg, p.PillOffText, W - Pad * s, 15 * s, s);
+            g.DrawString(t.StatusLine, body, subB, new RectangleF((Pad - 2) * s, 40 * s, W - 2 * Pad * s, 20 * s), midLeft);
 
             // monitors
-            StringFormat center = new StringFormat();
-            center.Alignment = StringAlignment.Center; center.LineAlignment = StringAlignment.Center;
             Screen[] all = Screen.AllScreens;
-            for (int i = 0; i < monRects.Count; i++)
+            for (int i = 0; i < monRects.Count && i < all.Length; i++)
             {
                 RectangleF r = monRects[i];
                 bool active = state != Art.Off && i == t.ActiveScreen;
-                using (GraphicsPath p = Art.Rounded(r, 7 * s))
+                using (GraphicsPath path = Art.Rounded(r, 10 * s))
                 {
-                    if (active)
-                    {
-                        using (LinearGradientBrush gb = new LinearGradientBrush(RectangleF.Inflate(r, 1, 1), Art.GradA, Art.GradB, 35f)) g.FillPath(gb, p);
-                        if (hover == i) using (SolidBrush hb = new SolidBrush(Color.FromArgb(28, 255, 255, 255))) g.FillPath(hb, p);
-                    }
-                    else
-                    {
-                        using (SolidBrush cb = new SolidBrush(hover == i ? cardHover : card)) g.FillPath(cb, p);
-                        using (Pen bp = new Pen(hover == i ? Art.GradA : border, 1f * s)) g.DrawPath(bp, p);
-                    }
+                    using (SolidBrush fill = new SolidBrush(active ? p.Accent : (hover == i ? p.RowHover : p.Card))) g.FillPath(fill, path);
+                    using (Pen pen = new Pen(active ? p.AccentBorder : (hover == i ? p.Accent : p.CardBorder), 1f * s)) g.DrawPath(pen, path);
+                    if (active && hover == i) using (SolidBrush hb = new SolidBrush(Color.FromArgb(26, 255, 255, 255))) g.FillPath(hb, path);
                 }
+                string line1 = active ? "Mac" : "Windows";
+                string line2 = active ? (state == Art.Connected ? "Click to take back" : "Waiting…")
+                                      : all[i].Bounds.Width + " × " + all[i].Bounds.Height;
                 RectangleF top = new RectangleF(r.X, r.Y + r.Height / 2 - 19 * s, r.Width, 20 * s);
                 RectangleF bottom = new RectangleF(r.X, r.Y + r.Height / 2 + 1 * s, r.Width, 16 * s);
-                string line1 = active ? "Mac" : "Windows";
-                string line2 = active ? (state == Art.Connected ? "Click to hand back" : "Waiting…")
-                                      : all[i].Bounds.Width + " × " + all[i].Bounds.Height;
-                using (SolidBrush b1 = new SolidBrush(active ? Color.White : text))
-                using (SolidBrush b2 = new SolidBrush(active ? Color.FromArgb(225, 255, 255, 255) : sub))
+                using (SolidBrush b1 = new SolidBrush(active ? p.OnAccent : p.Text))
+                using (SolidBrush b2 = new SolidBrush(active ? p.OnAccentSub : p.Sub))
                 {
                     g.DrawString(line1, monTitle, b1, top, center);
-                    g.DrawString(line2, monSub, b2, bottom, center);
+                    g.DrawString(line2, small, b2, bottom, center);
                 }
             }
 
-            // footer
-            using (Pen sp = new Pen(sep, 1f)) g.DrawLine(sp, 0, H - 44 * s, W, H - 44 * s);
-            string addr = t.FooterText;
-            SizeF asz = g.MeasureString(addr, body);
-            addrRect = new RectangleF(14 * s, H - 44 * s + (44 * s - asz.Height) / 2, asz.Width, asz.Height);
-            using (Font ul = new Font(body, hover == HoverAddr ? FontStyle.Underline : FontStyle.Regular))
-                g.DrawString(addr, ul, hover == HoverAddr ? textB : subB, addrRect.Location);
+            // settings card
+            using (GraphicsPath card = Art.Rounded(cardRect, 10 * s))
+            {
+                using (SolidBrush cb = new SolidBrush(p.Card)) g.FillPath(cb, card);
+                Region oldClip = g.Clip;
+                g.SetClip(card, CombineMode.Intersect);
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    int id = rows[i].Key;
+                    RectangleF r = rows[i].Value;
+                    if (hover == id) using (SolidBrush hb = new SolidBrush(p.RowHover)) g.FillRectangle(hb, r);
+                    if (i > 0) using (Pen sep = new Pen(p.CardBorder, 1f)) g.DrawLine(sep, r.X + 12 * s, r.Y, r.Right - 12 * s, r.Y);
 
-            if (hover == HoverGear)
-                using (GraphicsPath gp = Art.Rounded(gearRect, 5 * s))
-                using (SolidBrush hb = new SolidBrush(light ? Color.FromArgb(234, 234, 234) : Color.FromArgb(58, 58, 58))) g.FillPath(hb, gp);
-            using (Font icons = new Font("Segoe MDL2 Assets", 11f))
-                g.DrawString("", icons, subB, gearRect, center);
+                    RectangleF icon = new RectangleF(r.X + 8 * s, r.Y, 26 * s, r.Height);
+                    RectangleF label = new RectangleF(r.X + 36 * s, r.Y, r.Width - 80 * s, r.Height);
+                    if (id >= HitMac && id < HitPair)
+                    {
+                        string host = macs[id - HitMac].Host;
+                        g.DrawString("", icons, subB, icon, center);
+                        g.DrawString(host, body, textB, label, midLeft);
+                        Color dot = (connected == host && state == Art.Connected) ? p.DotOn
+                                  : (t.Problem && t.BadCodeHost == host ? p.DotBad : p.DotOff);
+                        using (SolidBrush db = new SolidBrush(dot)) g.FillEllipse(db, r.Right - 22 * s, r.Y + r.Height / 2 - 4 * s, 8 * s, 8 * s);
+                    }
+                    else if (id == HitPair)
+                    {
+                        g.DrawString("", icons, subB, icon, center);
+                        g.DrawString(macs.Count == 0 ? "Pair a Mac" : "Pair another Mac", body, subB, label, midLeft);
+                    }
+                    else if (id == HitAutostart)
+                    {
+                        g.DrawString("", icons, subB, icon, center);
+                        g.DrawString("Start with Windows", body, subB, label, midLeft);
+                        bool on = t.Autostart;
+                        RectangleF track = new RectangleF(r.Right - 44 * s, r.Y + r.Height / 2 - 9 * s, 32 * s, 18 * s);
+                        using (GraphicsPath tp = Art.Rounded(track, 9 * s))
+                        using (SolidBrush tb = new SolidBrush(on ? p.Accent : p.ToggleOff)) g.FillPath(tb, tp);
+                        float knobX = on ? track.Right - 16 * s : track.X + 2 * s;
+                        using (SolidBrush kb = new SolidBrush(Color.White)) g.FillEllipse(kb, knobX, track.Y + 2 * s, 14 * s, 14 * s);
+                    }
+                }
+                g.Clip = oldClip;
+                using (Pen bp = new Pen(p.CardBorder, 1f * s)) g.DrawPath(bp, card);
+            }
+
+            using (Font quitFont = new Font(small, hover == HitQuit ? FontStyle.Underline : FontStyle.Regular))
+                g.DrawString("Quit ScreenLend", quitFont, subB, quitRect, midRight);
         }
     }
 
-    int HitTest(Point p)
+    int HitTest(Point pt)
     {
-        for (int i = 0; i < monRects.Count; i++) if (monRects[i].Contains(p)) return i;
-        if (addrRect.Contains(p)) return HoverAddr;
-        if (gearRect.Contains(p)) return HoverGear;
+        for (int i = 0; i < monRects.Count; i++) if (monRects[i].Contains(pt)) return i;
+        foreach (KeyValuePair<int, RectangleF> r in rows) if (r.Value.Contains(pt)) return r.Key;
+        if (quitRect.Contains(pt)) return HitQuit;
         return -1;
     }
 
@@ -220,9 +310,11 @@ class Flyout : Form
         base.OnMouseClick(e);
         if (e.Button != MouseButtons.Left) return;
         int h = HitTest(e.Location);
-        if (h == HoverAddr) { t.FooterClick(this, new Point((int)addrRect.X, (int)addrRect.Bottom)); return; }
-        if (h == HoverGear) { t.ShowSettingsMenu(this, new Point((int)gearRect.X, (int)gearRect.Bottom)); return; }
         if (h < 0) return;
+        if (h == HitQuit) { t.Quit(); return; }
+        if (h == HitAutostart) { t.Autostart = !t.Autostart; Invalidate(); return; }
+        if (h == HitPair) { t.PromptSetup(null); return; }
+        if (h >= HitMac) { t.PromptSetup(macs[h - HitMac].Host); return; }
         if (t.State != Art.Off && t.ActiveScreen == h) t.Stop(); else t.Start(h);
         Invalidate();
     }
