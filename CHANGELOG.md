@@ -2,6 +2,11 @@
 
 All notable changes to ChromaBridge will be documented in this file.
 
+## [0.2.2] - 2026-12-09
+
+### Fixed (Eliminate False-Positive Congestion Drops on Active Scrolling/Dragging)
+- **Tuned `SO_NWRITE` Congestion Guard (`macos/Server.swift`)**: Raised `SO_SNDBUF` from `64 KB` to `256 KB` (large enough for a full 4:4:4 IDR keyframe without blocking `sendQueue`, while still halving the legacy `512 KB` buffer) and raised the `SO_NWRITE` threshold from `16 KB` to `128 KB`, requiring **3 consecutive frames** (~40 ms) of sustained kernel backlog outside a `150 ms` post-IDR grace window before dropping frames. Eliminates false-positive drops and IDR recovery hitches during normal `3–15 Mbps` scrolling/window dragging over Wi-Fi while preserving zero-backlog protection.
+
 ## [0.2.1] - 2026-12-09
 
 ### Fixed (Zero-Backlog Latency Under Continuous High-FPS Content)

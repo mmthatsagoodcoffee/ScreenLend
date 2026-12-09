@@ -11,14 +11,19 @@ final class StreamServer {
     private let sendQueue = DispatchQueue(label: "io.chromabridge.send", qos: .userInteractive)
     private var acceptThread: Thread?
     private var running = false
-    private static let socketSendBufferBytes: Int32 = 64 * 1024
-    private static let maxPendingPackets = 2
-    private static let maxKernelUnsentBytes: Int32 = 16 * 1024
+    private static let socketSendBufferBytes: Int32 = 256 * 1024
+    private static let maxPendingPackets = 3
+    private static let maxKernelUnsentBytes: Int32 = 128 * 1024
+    private static let drainKernelUnsentBytes: Int32 = 32 * 1024
+    private static let sustainedCongestionFrames = 3
+    private static let keyFrameGraceSec: CFAbsoluteTime = 0.15
     private static let keyFrameRequestCooldownSec: CFAbsoluteTime = 0.25
 
     private var pendingPackets = 0
+    private var congestedStreak = 0
     private var waitingForKeyFrame = false
     private var needKeyFrameOnDrain = false
+    private var lastKeyFrameSentTime: CFAbsoluteTime = 0
     private var lastKeyFrameRequestTime: CFAbsoluteTime = 0
     private(set) var bytesSentTotal: UInt64 = 0
     private(set) var framesSentTotal: UInt64 = 0
@@ -120,6 +125,8 @@ final class StreamServer {
             waitingForKeyFrame = true
             needKeyFrameOnDrain = false
             pendingPackets = 0
+            congestedStreak = 0
+            lastKeyFrameSentTime = 0
             lastKeyFrameRequestTime = 0
             stateLock.unlock()
 
@@ -150,11 +157,19 @@ final class StreamServer {
         }
         let now = CFAbsoluteTimeGetCurrent()
         let unsent = kernelUnsentBytes(fd: clientFD)
-        let congested = (pendingPackets >= StreamServer.maxPendingPackets) || (unsent > StreamServer.maxKernelUnsentBytes)
+        let inKeyFrameGrace = (now - lastKeyFrameSentTime) < StreamServer.keyFrameGraceSec
+        let kernelBackedUp = !inKeyFrameGrace && (unsent > StreamServer.maxKernelUnsentBytes)
+        if kernelBackedUp {
+            congestedStreak += 1
+        } else {
+            congestedStreak = 0
+        }
+        let congested = (pendingPackets >= StreamServer.maxPendingPackets) || (congestedStreak >= StreamServer.sustainedCongestionFrames)
+        let drained = (pendingPackets == 0) && (unsent <= StreamServer.drainKernelUnsentBytes)
 
         if waitingForKeyFrame {
             if !isKeyFrame {
-                let shouldReq = !congested && (needKeyFrameOnDrain || (now - lastKeyFrameRequestTime) >= StreamServer.keyFrameRequestCooldownSec)
+                let shouldReq = drained && (needKeyFrameOnDrain || (now - lastKeyFrameRequestTime) >= StreamServer.keyFrameRequestCooldownSec)
                 if shouldReq {
                     needKeyFrameOnDrain = false
                     lastKeyFrameRequestTime = now
@@ -163,7 +178,7 @@ final class StreamServer {
                 if shouldReq { requestKeyFrame() }
                 return
             }
-            if congested {
+            if pendingPackets >= StreamServer.maxPendingPackets {
                 droppedFramesTotal += 1
                 needKeyFrameOnDrain = true
                 stateLock.unlock()
@@ -171,12 +186,17 @@ final class StreamServer {
             }
             waitingForKeyFrame = false
             needKeyFrameOnDrain = false
+            congestedStreak = 0
+            lastKeyFrameSentTime = now
         } else if congested {
             droppedFramesTotal += 1
             waitingForKeyFrame = true
             needKeyFrameOnDrain = true
+            congestedStreak = 0
             stateLock.unlock()
             return
+        } else if isKeyFrame {
+            lastKeyFrameSentTime = now
         }
         pendingPackets += 1
         let targetFD = clientFD
@@ -223,7 +243,11 @@ final class StreamServer {
         let cfd = clientFD
         clientFD = -1
         waitingForKeyFrame = true
+        needKeyFrameOnDrain = false
         pendingPackets = 0
+        congestedStreak = 0
+        lastKeyFrameSentTime = 0
+        lastKeyFrameRequestTime = 0
         stateLock.unlock()
         if cfd >= 0 {
             Darwin.shutdown(cfd, SHUT_RDWR)

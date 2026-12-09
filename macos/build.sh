@@ -28,9 +28,9 @@ cat > "${APP}/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.2.1</string>
+  <string>0.2.2</string>
   <key>CFBundleVersion</key>
-  <string>3</string>
+  <string>4</string>
   <key>CFBundleIconFile</key>
   <string>ChromaBridge</string>
   <key>LSMinimumSystemVersion</key>
