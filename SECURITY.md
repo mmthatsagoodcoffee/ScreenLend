@@ -1,14 +1,14 @@
-# Security Policy
+# Security
 
-## Trust Model
+## Model
 
-ChromaBridge is designed strictly for **trusted local networks** (home/office LAN or private VPN/Tailscale overlays):
+- The Mac listens on TCP port 48100 while its display is on (active or paused), and not at all once the display is turned off or the app is quit.
+- A PC must prove it holds the Mac's pairing code before any video is sent, and the stream is encrypted with AES-256-GCM. Details and limits: [docs/PROTOCOL.md](docs/PROTOCOL.md).
+- The pairing code is the whole secret. Treat it like a password. If it may have leaked, choose **New Pairing Code…** in the Mac's menu and enter the new code on your PCs.
+- ScreenLend is meant for a home or office LAN. Do not forward port 48100 to the internet.
+- The protocol is built from standard primitives but has not been independently reviewed.
+- On Windows the receiver downloads mpv from `shinchiro/mpv-winbuild-cmake` on first use, without pinning a hash.
 
-- The raw HEVC TCP stream on port `48100` (default) is **unencrypted and unauthenticated**.
-- **Do not** expose port `48100` to the public Internet or untrusted Wi-Fi networks.
-- On multi-homed Macs, restrict binding to a specific LAN or VPN interface using `--bind <IPv4>`.
-- Remote switching over SSH relies on your existing OpenSSH key authentication; ChromaBridge never stores passwords.
+## Reporting a problem
 
-## Reporting a Vulnerability
-
-If you discover a security issue, please report it privately via GitHub Security Advisories on this repository rather than opening a public issue.
+Please report security issues privately through GitHub Security Advisories on this repository, not in a public issue.

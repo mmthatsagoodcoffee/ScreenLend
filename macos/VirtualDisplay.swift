@@ -15,7 +15,7 @@ final class VirtualDisplayManager {
     var pixelWidth: Int { hiDPI ? logicalWidth * 2 : logicalWidth }
     var pixelHeight: Int { hiDPI ? logicalHeight * 2 : logicalHeight }
 
-    init(width: Int, height: Int, refreshRate: Double, hiDPI: Bool, name: String = "ChromaBridge 4:4:4") {
+    init(width: Int, height: Int, refreshRate: Double, hiDPI: Bool, name: String = "ScreenLend") {
         self.logicalWidth = width
         self.logicalHeight = height
         self.refreshRate = refreshRate
@@ -26,7 +26,7 @@ final class VirtualDisplayManager {
     func start() throws {
         let desc = CGVirtualDisplayDescriptor()
         desc.name = displayName
-        desc.vendorID = 0x4342 // "CB" (ChromaBridge)
+        desc.vendorID = 0x534C // "SL" (ScreenLend)
         desc.productID = hiDPI ? 0x4442 : 0x4441
         desc.serialNum = 0x0001
         desc.maxPixelsWide = UInt32(pixelWidth)
@@ -41,7 +41,7 @@ final class VirtualDisplayManager {
         desc.queue = DispatchQueue.main
 
         guard let vd = CGVirtualDisplay(descriptor: desc), vd.displayID != 0 else {
-            throw NSError(domain: "ChromaBridge", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to create CGVirtualDisplay"])
+            throw NSError(domain: "ScreenLend", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to create CGVirtualDisplay"])
         }
 
         let settings = CGVirtualDisplaySettings()
@@ -55,7 +55,7 @@ final class VirtualDisplayManager {
         settings.modes = modes
 
         guard vd.apply(settings) else {
-            throw NSError(domain: "ChromaBridge", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to apply CGVirtualDisplaySettings"])
+            throw NSError(domain: "ScreenLend", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to apply CGVirtualDisplaySettings"])
         }
 
         self.display = vd

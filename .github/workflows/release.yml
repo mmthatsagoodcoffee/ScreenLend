@@ -11,37 +11,35 @@ permissions:
 
 jobs:
   build-windows:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-          cache: false
-      - name: Build single Windows receiver (amd64)
+      - name: Build tray app
+        shell: pwsh
         run: |
-          mkdir -p dist
-          cd windows
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-H=windowsgui -s -w" -o ../dist/ChromaBridge-windows-amd64.exe .
+          powershell -NoProfile -ExecutionPolicy Bypass -File windows\build.ps1
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item build\ScreenLend.exe dist\ScreenLend-windows-x64.exe
       - uses: actions/upload-artifact@v4
         with:
           name: windows-dist
-          path: dist/ChromaBridge-windows-amd64.exe
+          path: dist/ScreenLend-windows-x64.exe
 
   build-macos:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Build unified macOS app (arm64)
+      - name: Build ScreenLend.app (arm64)
         run: |
           chmod +x macos/build.sh
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then export SCREENLEND_VERSION="${GITHUB_REF_NAME#v}"; fi
           ./macos/build.sh
           mkdir -p dist
-          ditto -c -k --sequesterRsrc --keepParent build/ChromaBridge.app dist/ChromaBridge-macos-arm64.zip
+          ditto -c -k --sequesterRsrc --keepParent build/ScreenLend.app dist/ScreenLend-macos-arm64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: macos-dist
-          path: dist/ChromaBridge-macos-arm64.zip
+          path: dist/ScreenLend-macos-arm64.zip
 
   release:
     needs: [build-windows, build-macos]

@@ -10,7 +10,7 @@ final class DisplayCapture {
     private let fps: Int
     private let onFrame: (CVPixelBuffer) -> Void
     private var stream: CGDisplayStream?
-    private let captureQueue = DispatchQueue(label: "io.chromabridge.capture", qos: .userInteractive)
+    private let captureQueue = DispatchQueue(label: "io.screenlend.capture", qos: .userInteractive)
     private let lastFrameLock = NSLock()
     private var lastSurface: IOSurface?
     private var lastPixelBuffer: CVPixelBuffer?

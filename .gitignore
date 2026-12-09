@@ -3,6 +3,4 @@ dist/
 *.log
 *.h265
 .DS_Store
-config.env
-host.txt
-decoder.txt
+__pycache__/

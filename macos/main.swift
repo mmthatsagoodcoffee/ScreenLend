@@ -9,8 +9,9 @@ struct Config {
     var bindHost = "0.0.0.0"
     var port: UInt16 = 48100
     var hiDPI = false
-    var displayName = "ChromaBridge 4:4:4"
-    var stateFile = "\(NSHomeDirectory())/.cache/chromabridge/state"
+    var displayName = "ScreenLend"
+    var keyFile = Pairing.defaultPath
+    var stateFile = "\(NSHomeDirectory())/.cache/screenlend/state"
 
     static func parse() -> Config {
         var c = Config()
@@ -33,10 +34,11 @@ struct Config {
             case "--hidpi":      if let v = nextVal() { c.hiDPI = (v == "1" || v == "true") }
             case "--name":       if let v = nextVal() { c.displayName = v }
             case "--state-file": if let v = nextVal() { c.stateFile = v }
+            case "--key-file":   if let v = nextVal() { c.keyFile = v }
             case "--help", "-h":
                 print("""
-                ChromaBridgeSender — Native Apple Silicon HEVC 4:4:4 Virtual Display Streamer
-                Usage: ChromaBridgeSender [options]
+                ScreenLendSender: virtual display streamed as encrypted HEVC 4:4:4
+                Usage: ScreenLendSender [options]
                   --width <px>       Logical width (default: 1920)
                   --height <px>      Logical height (default: 1080)
                   --fps <hz>         Target refresh rate (default: 60)
@@ -44,7 +46,9 @@ struct Config {
                   --bind <ipv4>      Bind address (default: 0.0.0.0)
                   --port <port>      TCP port (default: 48100)
                   --hidpi <0|1>      Enable 2x HiDPI backing store (default: 0)
-                  --name <string>    Virtual display name (default: "ChromaBridge 4:4:4")
+                  --name <string>    Virtual display name (default: "ScreenLend")
+                  --key-file <path>  Pairing code file (default: ~/.config/screenlend/pairing.code,
+                                     created on first run). Only a PC holding this code can connect.
                 Signals:
                   SIGUSR1            Park virtual display (preserve windows, pause capture -> 0% CPU)
                   SIGUSR2            Unpark virtual display and resume capture
@@ -107,7 +111,11 @@ final class AppRunner {
         // Allow WindowServer to register the new virtual display before capture attaches
         usleep(700_000)
 
-        server = StreamServer(bindHost: config.bindHost, port: config.port) { [weak self] in
+        let pairingCode = try Pairing.loadOrCreate(path: config.keyFile)
+        print("PAIRING_FILE=\(config.keyFile)")
+        fflush(stdout)
+
+        server = StreamServer(bindHost: config.bindHost, port: config.port, pairingKey: Pairing.key(fromCode: pairingCode)) { [weak self] in
             guard let self = self, !self.isParked else { return }
             self.encoder.requestKeyFrame()
             if let pb = self.capture.latestPixelBuffer() {
@@ -231,7 +239,7 @@ let cfg = Config.parse()
 // Prevent macOS App Nap / efficiency-core throttling for real-time display streaming
 let activityToken = ProcessInfo.processInfo.beginActivity(
     options: [.userInitiated, .latencyCritical],
-    reason: "ChromaBridge real-time virtual display streaming"
+    reason: "ScreenLend real-time virtual display streaming"
 )
 _ = activityToken
 let runner = AppRunner(config: cfg)

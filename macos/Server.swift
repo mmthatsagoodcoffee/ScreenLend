@@ -1,14 +1,20 @@
 import Foundation
 import Darwin
+import CryptoKit
 
+/// Serves the encoded stream to one authenticated client at a time.
+/// A client must prove it holds the pairing key before any video is sent,
+/// and every frame is sealed with AES-256-GCM (docs/PROTOCOL.md).
 final class StreamServer {
     private let bindHost: String
     private let port: UInt16
+    private let pairingKey: SymmetricKey
+    private var cipher: RecordCipher?
     private let onClientConnected: () -> Void
     private var listenFD: Int32 = -1
     private var clientFD: Int32 = -1
     private let stateLock = NSLock()
-    private let sendQueue = DispatchQueue(label: "io.chromabridge.send", qos: .userInteractive)
+    private let sendQueue = DispatchQueue(label: "io.screenlend.send", qos: .userInteractive)
     private var acceptThread: Thread?
     private var running = false
     private static let socketSendBufferBytes: Int32 = 256 * 1024
@@ -29,9 +35,10 @@ final class StreamServer {
     private(set) var framesSentTotal: UInt64 = 0
     private(set) var droppedFramesTotal: UInt64 = 0
 
-    init(bindHost: String = "0.0.0.0", port: UInt16, onClientConnected: @escaping () -> Void) {
+    init(bindHost: String = "0.0.0.0", port: UInt16, pairingKey: SymmetricKey, onClientConnected: @escaping () -> Void) {
         self.bindHost = bindHost
         self.port = port
+        self.pairingKey = pairingKey
         self.onClientConnected = onClientConnected
     }
 
@@ -84,7 +91,7 @@ final class StreamServer {
         listenFD = fd
         running = true
         let t = Thread { [weak self] in self?.acceptLoop() }
-        t.name = "ChromaBridge.Accept"
+        t.name = "ScreenLend.Accept"
         acceptThread = t
         t.start()
     }
@@ -119,9 +126,18 @@ final class StreamServer {
             inet_ntop(AF_INET, &ipAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
             let ipStr = String(cString: ipBuf)
 
+            // Nothing is sent, and the current viewer is kept, until this peer proves it holds the pairing key.
+            guard let streamKey = handshake(fd: cfd) else {
+                fputs("[server] rejected \(ipStr): pairing handshake failed\n", stderr)
+                Darwin.shutdown(cfd, SHUT_RDWR)
+                Darwin.close(cfd)
+                continue
+            }
+
             stateLock.lock()
             let oldFD = clientFD
             clientFD = cfd
+            cipher = RecordCipher(key: streamKey)
             waitingForKeyFrame = true
             needKeyFrameOnDrain = false
             pendingPackets = 0
@@ -135,9 +151,39 @@ final class StreamServer {
                 Darwin.close(oldFD)
             }
 
-            fputs("[server] client connected from \(ipStr)\n", stderr)
+            fputs("[server] client authenticated from \(ipStr)\n", stderr)
             onClientConnected()
         }
+    }
+
+    private func readFull(fd: Int32, count: Int) -> Data? {
+        var buf = [UInt8](repeating: 0, count: count)
+        var got = 0
+        while got < count {
+            let n = buf.withUnsafeMutableBytes { Darwin.recv(fd, $0.baseAddress!.advanced(by: got), count - got, 0) }
+            if n <= 0 {
+                if n < 0 && errno == EINTR { continue }
+                return nil
+            }
+            got += n
+        }
+        return Data(buf)
+    }
+
+    /// Mutual proof of the pairing key. Returns the per-connection stream key, or nil.
+    private func handshake(fd: Int32) -> SymmetricKey? {
+        var tv = timeval(tv_sec: 3, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        guard let hello = readFull(fd: fd, count: 36), hello.prefix(4) == Wire.magic else { return nil }
+        let clientNonce = hello.subdata(in: 4..<36)
+        let serverNonce = Wire.randomNonce()
+        let proof = serverNonce + Wire.serverTag(key: pairingKey, clientNonce: clientNonce, serverNonce: serverNonce)
+        guard writeAll(fd: fd, data: proof) else { return nil }
+
+        guard let clientTag = readFull(fd: fd, count: 32),
+              Wire.clientTagIsValid(clientTag, key: pairingKey, clientNonce: clientNonce, serverNonce: serverNonce) else { return nil }
+        return Wire.streamKey(key: pairingKey, clientNonce: clientNonce, serverNonce: serverNonce)
     }
 
     private func kernelUnsentBytes(fd: Int32) -> Int32 {
@@ -200,11 +246,16 @@ final class StreamServer {
         }
         pendingPackets += 1
         let targetFD = clientFD
+        let targetCipher = cipher
         stateLock.unlock()
 
+        // Sealed on the serial send queue so record counters match the order on the wire.
         sendQueue.async { [weak self] in
             guard let self = self else { return }
-            let ok = self.writeAll(fd: targetFD, data: data)
+            var ok = false
+            if let sealed = targetCipher?.seal(data) {
+                ok = self.writeAll(fd: targetFD, data: sealed)
+            }
             self.stateLock.lock()
             if self.pendingPackets > 0 { self.pendingPackets -= 1 }
             if ok {

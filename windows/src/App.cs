@@ -1,0 +1,340 @@
+// ScreenLend for Windows: lend one of this PC's monitors to a Mac as an extended display.
+// Tray icon -> flyout with the monitors; the receiver runs inside this process.
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+[assembly: AssemblyTitle("ScreenLend")]
+[assembly: AssemblyProduct("ScreenLend")]
+[assembly: AssemblyDescription("Lend a PC monitor to a Mac as an extended display")]
+[assembly: AssemblyVersion("0.1.0.0")]
+
+static class Program
+{
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+
+    [STAThread]
+    static int Main(string[] args)
+    {
+        if (args.Length == 2 && args[0] == "--write-ico") { Art.WriteIco(args[1]); return 0; }
+        if (args.Length == 3 && args[0] == "--write-png") { Art.WritePng(args[1], int.Parse(args[2])); return 0; }
+        if (args.Length == 1 && args[0] == "--self-test") return SelfTest.Run();
+        if (args.Length == 6 && args[0] == "--run") return RunHeadless(args);
+        bool created;
+        using (new Mutex(true, "ScreenLend.SingleInstance", out created))
+        {
+            if (!created) return 0;
+            SetProcessDPIAware();
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new Tray(Array.IndexOf(args, "--show") >= 0));
+        }
+        return 0;
+    }
+
+    // --run <host> <port> <code> <screen> <seconds>: receiver without the tray, for tests and scripts.
+    // Exit code: 0 connected at some point, 3 pairing code mismatch, 1 never connected.
+    static int RunHeadless(string[] a)
+    {
+        string code = Pairing.Normalize(a[3]);
+        if (code == null) return 2;
+        Receiver r = new Receiver();
+        List<Target> targets = new List<Target>();
+        targets.Add(new Target(a[1], int.Parse(a[2]), Pairing.KeyFromCode(code)));
+        r.Start(targets, int.Parse(a[4]));
+        bool connected = false, badCode = false;
+        DateTime end = DateTime.UtcNow.AddSeconds(double.Parse(a[5], System.Globalization.CultureInfo.InvariantCulture));
+        while (DateTime.UtcNow < end && r.Running)
+        {
+            if (r.Status == Receiver.Connected) connected = true;
+            if (r.Status == Receiver.BadCode) badCode = true;
+            Thread.Sleep(100);
+        }
+        r.Stop();
+        return connected ? 0 : (badCode ? 3 : 1);
+    }
+}
+
+class Tray : ApplicationContext
+{
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    const string RunName = "ScreenLend";
+
+    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
+
+    readonly NotifyIcon tray = new NotifyIcon();
+    readonly ContextMenuStrip menu = new ContextMenuStrip();
+    readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+    readonly Receiver receiver = new Receiver();
+    readonly Flyout flyout;
+    int lastStatus = -1;
+    bool lastLight;
+    string shownError = "";
+    IntPtr lastIcon = IntPtr.Zero;
+
+    // What the flyout draws: Art.Off / Art.Waiting / Art.Connected
+    public int State { get; private set; }
+    public int ActiveScreen { get; private set; }
+    public bool Problem { get; private set; }
+    public string StatusLine { get; private set; }
+
+    public Tray(bool showPanel)
+    {
+        ActiveScreen = -1;
+        StatusLine = "";
+        flyout = new Flyout(this);
+        menu.Opening += delegate(object s, System.ComponentModel.CancelEventArgs e) { BuildMenu(); e.Cancel = false; };
+        tray.ContextMenuStrip = menu;
+        tray.MouseUp += delegate(object s, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            if (flyout.Visible) { flyout.Hide(); return; }
+            if ((DateTime.UtcNow - flyout.HiddenAt).TotalMilliseconds < 300) return; // this click just closed it
+            flyout.ShowNearTray();
+        };
+        timer.Interval = 500;
+        timer.Tick += delegate { RefreshState(false); };
+        RefreshState(true);
+        tray.Visible = true;
+        timer.Start();
+
+        if (showPanel)
+        {
+            System.Windows.Forms.Timer once = new System.Windows.Forms.Timer();
+            once.Interval = 300;
+            once.Tick += delegate { once.Stop(); once.Dispose(); flyout.ShowNearTray(); };
+            once.Start();
+        }
+    }
+
+    public void RefreshState(bool force)
+    {
+        int st = receiver.Status;
+        bool light = Theme.LightTaskbar();
+        if (st == Receiver.Off) ActiveScreen = -1;
+
+        State = st == Receiver.Connected ? Art.Connected : (st == Receiver.Off ? Art.Off : Art.Waiting);
+        Problem = st == Receiver.BadCode;
+        switch (st)
+        {
+            case Receiver.Connected: StatusLine = "Connected to " + receiver.ConnectedHost; break;
+            case Receiver.Waiting: StatusLine = "Waiting for the Mac…"; break;
+            case Receiver.Preparing: StatusLine = "Downloading the video player (first run)…"; break;
+            case Receiver.BadCode: StatusLine = "Pairing code doesn't match on " + receiver.BadCodeHost; break;
+            default: StatusLine = "Off. Click a monitor to lend it to the Mac."; break;
+        }
+
+        string err = receiver.Error;
+        if (err != "" && err != shownError)
+        {
+            shownError = err;
+            tray.ShowBalloonTip(6000, "ScreenLend", err, ToolTipIcon.Warning);
+        }
+
+        if (!force && st == lastStatus && light == lastLight) return;
+        lastStatus = st; lastLight = light;
+        int sz = Math.Max(16, SystemInformation.SmallIconSize.Width);
+        using (Bitmap b = Art.TrayBitmap(sz, State, light))
+        {
+            Icon ico = Icon.FromHandle(b.GetHicon());
+            tray.Icon = ico;
+            if (lastIcon != IntPtr.Zero) DestroyIcon(lastIcon);
+            lastIcon = ico.Handle;
+        }
+        tray.Text = "ScreenLend: " + (State == Art.Connected ? "connected" : (State == Art.Off ? "off" : (Problem ? "pairing code mismatch" : "waiting for Mac")));
+        if (flyout.Visible) flyout.Invalidate();
+    }
+
+    public void Start(int screenIndex)
+    {
+        List<MacEntry> macs = Settings.Macs;
+        if (macs.Count == 0) { PromptSetup(null); macs = Settings.Macs; if (macs.Count == 0) return; }
+        List<Target> targets = new List<Target>();
+        foreach (MacEntry m in macs) targets.Add(new Target(m.Host, Settings.DefaultPort, Pairing.KeyFromCode(m.Code)));
+        shownError = "";
+        receiver.Start(targets, screenIndex);
+        ActiveScreen = screenIndex;
+        RefreshState(true);
+    }
+
+    public void Stop()
+    {
+        receiver.Stop();
+        ActiveScreen = -1;
+        RefreshState(true);
+    }
+
+    public string FooterText
+    {
+        get
+        {
+            List<MacEntry> macs = Settings.Macs;
+            if (macs.Count == 0) return "Pair with a Mac…";
+            if (macs.Count == 1) return "Mac: " + macs[0].Host;
+            return macs.Count + " Macs paired";
+        }
+    }
+
+    public void FooterClick(Control at, Point p)
+    {
+        List<MacEntry> macs = Settings.Macs;
+        if (macs.Count == 0) PromptSetup(null);
+        else if (macs.Count == 1) PromptSetup(macs[0].Host);
+        else menu.Show(at, p);
+    }
+
+    // Add a Mac (editHost == null) or edit/remove one. Address and pairing code are both
+    // shown by the Mac's menu bar app.
+    public void PromptSetup(string editHost)
+    {
+        flyout.Hide();
+        List<MacEntry> macs = Settings.Macs;
+        MacEntry editing = null;
+        foreach (MacEntry m in macs) if (editHost != null && m.Host == editHost) editing = m;
+
+        using (Form f = new Form())
+        {
+            f.Text = editing == null ? "Pair with a Mac" : "Paired Mac";
+            f.Font = SystemFonts.MessageBoxFont;
+            f.FormBorderStyle = FormBorderStyle.FixedDialog;
+            f.MaximizeBox = false; f.MinimizeBox = false; f.ShowInTaskbar = false;
+            f.StartPosition = FormStartPosition.CenterScreen;
+            f.AutoScaleDimensions = new SizeF(96f, 96f);
+            f.AutoScaleMode = AutoScaleMode.Dpi;
+            f.ClientSize = new Size(400, 222);
+            f.TopMost = true;
+
+            Label intro = new Label();
+            intro.Text = "On the Mac, open the ScreenLend menu bar icon. It shows both values.";
+            intro.SetBounds(14, 12, 372, 36);
+            Label l1 = new Label(); l1.Text = "Mac address or name"; l1.SetBounds(14, 54, 372, 18);
+            TextBox host = new TextBox(); host.SetBounds(14, 74, 372, 24);
+            Label l2 = new Label(); l2.Text = "Pairing code"; l2.SetBounds(14, 108, 372, 18);
+            TextBox code = new TextBox(); code.SetBounds(14, 128, 372, 24);
+            code.Font = new Font("Consolas", f.Font.Size + 1f);
+            code.CharacterCasing = CharacterCasing.Upper;
+            if (editing != null) { host.Text = editing.Host; code.Text = Pairing.Format(editing.Code); }
+            Button ok = new Button(); ok.Text = "Save"; ok.SetBounds(216, 180, 80, 28); ok.DialogResult = DialogResult.OK;
+            Button cancel = new Button(); cancel.Text = "Cancel"; cancel.SetBounds(306, 180, 80, 28); cancel.DialogResult = DialogResult.Cancel;
+            Button remove = new Button(); remove.Text = "Remove"; remove.SetBounds(14, 180, 80, 28); remove.DialogResult = DialogResult.Abort;
+            remove.Visible = editing != null;
+            f.Controls.AddRange(new Control[] { intro, l1, host, l2, code, ok, cancel, remove });
+            f.AcceptButton = ok; f.CancelButton = cancel;
+
+            bool changed = false;
+            while (true)
+            {
+                DialogResult r = f.ShowDialog();
+                if (r == DialogResult.Abort && editing != null) { macs.Remove(editing); changed = true; break; }
+                if (r != DialogResult.OK) break;
+                string h = host.Text.Trim();
+                string c = Pairing.Normalize(code.Text);
+                if (!Regex.IsMatch(h, @"^[A-Za-z0-9.\-]{1,253}$"))
+                {
+                    MessageBox.Show(f, "That doesn't look like an IP address or host name.", "ScreenLend", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    continue;
+                }
+                if (c == null)
+                {
+                    MessageBox.Show(f, "The pairing code is 25 letters and digits, as shown on the Mac.", "ScreenLend", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    continue;
+                }
+                if (editing == null) { editing = new MacEntry(); macs.Add(editing); }
+                editing.Host = h; editing.Code = c;
+                changed = true;
+                break;
+            }
+            if (!changed) return;
+            Settings.Macs = macs;
+            int s = ActiveScreen;
+            if (s >= 0 && receiver.Status != Receiver.Off) { if (macs.Count > 0) Start(s); else Stop(); }
+        }
+    }
+
+    bool Autostart
+    {
+        get { using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey)) { return k != null && k.GetValue(RunName) != null; } }
+        set
+        {
+            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey, true))
+            {
+                if (k == null) return;
+                if (value) k.SetValue(RunName, "\"" + Application.ExecutablePath + "\"");
+                else k.DeleteValue(RunName, false);
+            }
+        }
+    }
+
+    void BuildMenu()
+    {
+        menu.Items.Clear();
+        foreach (MacEntry m in Settings.Macs)
+        {
+            string h = m.Host;
+            ToolStripMenuItem item = new ToolStripMenuItem("Mac: " + h + "…");
+            item.Click += delegate { PromptSetup(h); };
+            menu.Items.Add(item);
+        }
+        ToolStripMenuItem pair = new ToolStripMenuItem("Pair with a Mac…");
+        pair.Click += delegate { PromptSetup(null); };
+        menu.Items.Add(pair);
+        ToolStripMenuItem auto = new ToolStripMenuItem("Start with Windows");
+        auto.Checked = Autostart;
+        auto.Click += delegate { Autostart = !Autostart; };
+        menu.Items.Add(auto);
+        menu.Items.Add(new ToolStripSeparator());
+        ToolStripMenuItem off = new ToolStripMenuItem("Take the monitor back");
+        off.Enabled = receiver.Status != Receiver.Off;
+        off.Click += delegate { Stop(); };
+        menu.Items.Add(off);
+        ToolStripMenuItem quit = new ToolStripMenuItem("Quit");
+        quit.Click += delegate { receiver.Stop(); timer.Stop(); tray.Visible = false; tray.Dispose(); ExitThread(); };
+        menu.Items.Add(quit);
+    }
+
+    public void ShowSettingsMenu(Control at, Point p) { menu.Show(at, p); }
+}
+
+// `ScreenLend.exe --self-test`: checks the crypto against published vectors. Exit code 0 = pass.
+static class SelfTest
+{
+    static byte[] Hex(string s)
+    {
+        byte[] b = new byte[s.Length / 2];
+        for (int i = 0; i < b.Length; i++) b[i] = Convert.ToByte(s.Substring(i * 2, 2), 16);
+        return b;
+    }
+
+    static string ToHex(byte[] b) { return BitConverter.ToString(b).Replace("-", "").ToLowerInvariant(); }
+
+    public static int Run()
+    {
+        int fails = 0;
+        // HKDF-SHA256, RFC 5869 test case 1 (first 32 bytes of OKM)
+        byte[] okm = Kdf.Hkdf32(Hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"), Hex("000102030405060708090a0b0c"), Hex("f0f1f2f3f4f5f6f7f8f9"));
+        if (ToHex(okm) != "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf") fails++;
+        // AES-256-GCM, NIST gcmEncryptExtIV256 style vector (McGrew & Viega test case 16)
+        byte[] key = Hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308");
+        byte[] iv = Hex("cafebabefacedbaddecaf888");
+        byte[] aad = Hex("feedfacedeadbeeffeedfacedeadbeef");
+        byte[] pt = Hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39");
+        byte[] ct = new byte[pt.Length], tag = new byte[16], back = new byte[pt.Length];
+        using (AesGcm256 g = new AesGcm256(key))
+        {
+            g.Encrypt(iv, aad, pt, pt.Length, ct, tag);
+            if (ToHex(ct) != "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662") fails++;
+            if (!g.Decrypt(iv, aad, ct, ct.Length, tag, back) || ToHex(back) != ToHex(pt)) fails++;
+            tag[0] ^= 1;
+            if (g.Decrypt(iv, aad, ct, ct.Length, tag, back)) fails++;
+        }
+        if (Pairing.Normalize("abcde-fghjk-lmnpq-rstuv-wxyz2") != "ABCDEFGHJKLMNPQRSTUVWXYZ2") fails++;
+        if (Pairing.Normalize("ABCDE-FGHJK-LMNPQ-RSTUV-WXYZ0") != null) fails++;
+        return fails;
+    }
+}

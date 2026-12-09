@@ -1,215 +1,355 @@
 import Cocoa
 import Carbon.HIToolbox
 
+// ScreenLend menu bar app. Starts and stops the sender helper, shows the address and
+// pairing code a PC needs, and toggles the display with Cmd+Opt+Shift+W.
+
 enum BridgeState {
-    case active
-    case parked
+    case active   // virtual display on, a paired PC can show it
+    case parked   // display kept (windows preserved) but moved aside and not streamed
     case off
 }
 
-enum AppLanguage: String {
-    case auto = "auto"
-    case en = "en"
-    case zh = "zh"
-}
-
-final class L10n {
-    private static let prefKey = "ChromaBridgeMenuLanguage"
-
-    var mode: AppLanguage {
-        get {
-            let raw = UserDefaults.standard.string(forKey: L10n.prefKey) ?? "auto"
-            return AppLanguage(rawValue: raw) ?? .auto
-        }
-        set {
-            UserDefaults.standard.set(newValue.rawValue, forKey: L10n.prefKey)
-        }
-    }
-
-    var isZH: Bool {
-        switch mode {
-        case .en: return false
-        case .zh: return true
-        case .auto:
-            let lang = Locale.preferredLanguages.first?.lowercased() ?? "en"
-            return lang.hasPrefix("zh")
-        }
-    }
-
-    func status(_ s: BridgeState) -> String {
-        switch s {
-        case .active: return isZH ? "● Mac 扩展副屏（真 4:4:4）" : "● Mac Extended Display (4:4:4)"
-        case .parked: return isZH ? "◐ Windows 桌面（副屏已保活）" : "◐ Windows Desktop (Display Parked)"
-        case .off:    return isZH ? "○ 副屏未开启" : "○ Virtual Display Off"
-        }
-    }
-
-    func switching() -> String { isZH ? "正在切换..." : "Switching..." }
-
-    func primaryToggle(_ s: BridgeState) -> String {
-        switch s {
-        case .active: return isZH ? "切到 Windows 桌面（保活窗口）  ⌘⌥⇧W" : "Switch to Windows Desktop  ⌘⌥⇧W"
-        case .parked: return isZH ? "切回 Mac 扩展副屏（热恢复）  ⌘⌥⇧W" : "Resume Mac Extended Display  ⌘⌥⇧W"
-        case .off:    return isZH ? "开启 Mac 扩展副屏  ⌘⌥⇧W" : "Start Mac Extended Display  ⌘⌥⇧W"
-        }
-    }
-
-    func turnOff() -> String      { isZH ? "彻底关闭副屏（回收虚拟屏）" : "Turn Off Virtual Display" }
-    func settings() -> String     { isZH ? "打开配置..." : "Settings..." }
-    func languageMenu() -> String { isZH ? "语言 / Language" : "Language / 语言" }
-    func langAuto() -> String     { isZH ? "跟随系统 (Auto)" : "Auto (System)" }
-    func quit() -> String         { isZH ? "退出菜单栏" : "Quit ChromaBridge" }
-
-    func tooltip(_ s: BridgeState) -> String {
-        switch s {
-        case .active: return isZH ? "ChromaBridge：Mac 扩展副屏运行中（⌘⌥⇧W 切到 Windows）" : "ChromaBridge: Mac 4:4:4 Display Active (⌘⌥⇧W to switch to Windows)"
-        case .parked: return isZH ? "ChromaBridge：Windows 桌面模式，副屏已保活（⌘⌥⇧W 热切回 Mac）" : "ChromaBridge: Windows Desktop, Display Parked (⌘⌥⇧W to resume Mac)"
-        case .off:    return isZH ? "ChromaBridge：未开启（⌘⌥⇧W 启动 Mac 副屏）" : "ChromaBridge: Off (⌘⌥⇧W to start Mac Display)"
-        }
-    }
-}
-
 final class MenuBarController: NSObject {
+    private static let senderName = "ScreenLendSender"
+    private let cacheDir = "\(NSHomeDirectory())/.cache/screenlend"
+    private var statePath: String { "\(cacheDir)/state" }
+    private var logPath: String { "\(cacheDir)/sender.log" }
+
     private var statusItem: NSStatusItem!
     private var statusMenuItem: NSMenuItem!
     private var toggleMenuItem: NSMenuItem!
     private var offMenuItem: NSMenuItem!
-    private var cfgMenuItem: NSMenuItem!
-    private var langMenuItem: NSMenuItem!
-    private var langAutoItem: NSMenuItem!
-    private var langEnItem: NSMenuItem!
-    private var langZhItem: NSMenuItem!
-    private var quitMenuItem: NSMenuItem!
+    private var addressMenuItem: NSMenuItem!
+    private var codeMenuItem: NSMenuItem!
+    private var resolutionItems: [NSMenuItem] = []
     private var hotKeyRef: EventHotKeyRef?
     private var pollTimer: Timer?
-    private var isBusy = false
+    private var sender: Process?
     private var lastState: BridgeState = .off
-    private let cliPath: String
-    private let statePath: String
-    private let l10n = L10n()
+    private var warnedAboutPermission = false
 
-    override init() {
-        self.cliPath = MenuBarController.findCLI()
-        self.statePath = "\(NSHomeDirectory())/.cache/chromabridge/state"
-        super.init()
+    private let resolutions: [(String, Int, Int)] = [
+        ("1920 × 1080", 1920, 1080),
+        ("2560 × 1440", 2560, 1440),
+        ("3440 × 1440", 3440, 1440),
+        ("3840 × 2160", 3840, 2160)
+    ]
+
+    // MARK: settings
+
+    private var width: Int {
+        let v = UserDefaults.standard.integer(forKey: "width"); return v > 0 ? v : 1920
+    }
+    private var height: Int {
+        let v = UserDefaults.standard.integer(forKey: "height"); return v > 0 ? v : 1080
+    }
+    private var fps: Int {
+        let v = UserDefaults.standard.integer(forKey: "fps"); return v > 0 ? v : 60
+    }
+    private var bitrate: Int {
+        let v = UserDefaults.standard.integer(forKey: "bitrate"); return v > 0 ? v : 20
     }
 
-    static func findCLI() -> String {
-        let envPath = ProcessInfo.processInfo.environment["CHROMABRIDGE_CLI"] ?? ""
-        if !envPath.isEmpty && FileManager.default.isExecutableFile(atPath: envPath) {
-            return envPath
-        }
-        if let bundled = Bundle.main.path(forResource: "chromabridge", ofType: nil),
-           FileManager.default.isExecutableFile(atPath: bundled) {
-            return bundled
-        }
-        let home = NSHomeDirectory()
-        for c in [
-            "\(home)/.local/bin/chromabridge",
-            "/opt/homebrew/bin/chromabridge",
-            "/usr/local/bin/chromabridge"
-        ] where FileManager.default.isExecutableFile(atPath: c) {
-            return c
-        }
-        return "/opt/homebrew/bin/chromabridge"
+    private var pairingCode: String {
+        (try? Pairing.loadOrCreate()) ?? ""
     }
+
+    /// Bonjour name plus the first LAN IPv4, e.g. "my-macbook.local · 192.168.1.20".
+    private func addresses() -> (name: String, ip: String) {
+        var name = ProcessInfo.processInfo.hostName
+        if !name.hasSuffix(".local"), let local = Host.current().localizedName {
+            name = local.replacingOccurrences(of: " ", with: "-") + ".local"
+        }
+        var ip = ""
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&ifaddr) == 0 {
+            var p = ifaddr
+            while let cur = p {
+                let ifa = cur.pointee
+                if let sa = ifa.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET), (ifa.ifa_flags & UInt32(IFF_LOOPBACK)) == 0 {
+                    let ifName = String(cString: ifa.ifa_name)
+                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if ifName.hasPrefix("en"),
+                       getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let s = String(cString: host)
+                        if !s.hasPrefix("169.254.") && ip.isEmpty { ip = s }
+                    }
+                }
+                p = ifa.ifa_next
+            }
+            freeifaddrs(ifaddr)
+        }
+        return (name, ip)
+    }
+
+    // MARK: menu
 
     func start() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-
         let menu = NSMenu()
         menu.autoenablesItems = false
 
         statusMenuItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
         statusMenuItem.isEnabled = false
         menu.addItem(statusMenuItem)
-
         menu.addItem(NSMenuItem.separator())
 
         toggleMenuItem = NSMenuItem(title: "", action: #selector(onToggle), keyEquivalent: "")
         toggleMenuItem.target = self
         menu.addItem(toggleMenuItem)
-
-        offMenuItem = NSMenuItem(title: "", action: #selector(onOff), keyEquivalent: "")
+        offMenuItem = NSMenuItem(title: "Turn Off Display", action: #selector(onOff), keyEquivalent: "")
         offMenuItem.target = self
         menu.addItem(offMenuItem)
-
         menu.addItem(NSMenuItem.separator())
 
-        cfgMenuItem = NSMenuItem(title: "", action: #selector(onOpenConfig), keyEquivalent: "")
-        cfgMenuItem.target = self
-        menu.addItem(cfgMenuItem)
+        let pairHeader = NSMenuItem(title: "To pair a PC, enter these in ScreenLend on Windows:", action: nil, keyEquivalent: "")
+        pairHeader.isEnabled = false
+        menu.addItem(pairHeader)
+        addressMenuItem = NSMenuItem(title: "", action: #selector(onCopyAddress), keyEquivalent: "")
+        addressMenuItem.target = self
+        menu.addItem(addressMenuItem)
+        codeMenuItem = NSMenuItem(title: "", action: #selector(onCopyCode), keyEquivalent: "")
+        codeMenuItem.target = self
+        menu.addItem(codeMenuItem)
+        let newCode = NSMenuItem(title: "New Pairing Code…", action: #selector(onNewCode), keyEquivalent: "")
+        newCode.target = self
+        menu.addItem(newCode)
+        menu.addItem(NSMenuItem.separator())
 
-        // Language submenu (Auto / English / 简体中文)
-        let langSub = NSMenu()
-        langAutoItem = NSMenuItem(title: "", action: #selector(onLangAuto), keyEquivalent: "")
-        langAutoItem.target = self
-        langSub.addItem(langAutoItem)
+        let resMenu = NSMenu()
+        for (i, r) in resolutions.enumerated() {
+            let item = NSMenuItem(title: r.0, action: #selector(onResolution(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = i
+            resMenu.addItem(item)
+            resolutionItems.append(item)
+        }
+        let resItem = NSMenuItem(title: "Display Size", action: nil, keyEquivalent: "")
+        resItem.submenu = resMenu
+        menu.addItem(resItem)
+        menu.addItem(NSMenuItem.separator())
 
-        langEnItem = NSMenuItem(title: "English", action: #selector(onLangEn), keyEquivalent: "")
-        langEnItem.target = self
-        langSub.addItem(langEnItem)
+        let quit = NSMenuItem(title: "Quit ScreenLend", action: #selector(onQuit), keyEquivalent: "q")
+        quit.target = self
+        menu.addItem(quit)
 
-        langZhItem = NSMenuItem(title: "简体中文", action: #selector(onLangZh), keyEquivalent: "")
-        langZhItem.target = self
-        langSub.addItem(langZhItem)
-
-        langMenuItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        langMenuItem.submenu = langSub
-        menu.addItem(langMenuItem)
-
-        quitMenuItem = NSMenuItem(title: "", action: #selector(onQuit), keyEquivalent: "q")
-        quitMenuItem.target = self
-        menu.addItem(quitMenuItem)
-
+        menu.delegate = self
         statusItem.menu = menu
 
-        updateUI(state: .off)
         registerGlobalHotKey()
-        refreshStatus()
-
+        updateUI(state: detectState())
         pollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            self?.refreshStatus()
+            guard let self = self else { return }
+            self.updateUI(state: self.detectState())
         }
     }
 
     private func updateUI(state: BridgeState) {
         lastState = state
         if let btn = statusItem?.button {
-            if #available(macOS 11.0, *) {
-                let symbol: String
-                switch state {
-                case .active: symbol = "display.2"
-                case .parked: symbol = "rectangle.on.rectangle"
-                case .off:    symbol = "display"
-                }
-                let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "ChromaBridge")
-                img?.isTemplate = true
-                btn.image = img
-                btn.title = ""
-            } else {
-                btn.title = state == .active ? "CB●" : "CB"
+            let symbol: String
+            switch state {
+            case .active: symbol = "display.2"
+            case .parked: symbol = "rectangle.on.rectangle"
+            case .off:    symbol = "display"
             }
-            btn.toolTip = l10n.tooltip(state)
+            let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "ScreenLend")
+            img?.isTemplate = true
+            btn.image = img
+            btn.toolTip = "ScreenLend (⌘⌥⇧W)"
         }
-        guard statusMenuItem != nil else { return }
+        switch state {
+        case .active:
+            statusMenuItem.title = "● Extended display on"
+            toggleMenuItem.title = "Pause Display (keep windows)  ⌘⌥⇧W"
+        case .parked:
+            statusMenuItem.title = "◐ Display paused"
+            toggleMenuItem.title = "Resume Display  ⌘⌥⇧W"
+        case .off:
+            statusMenuItem.title = "○ Display off"
+            toggleMenuItem.title = "Start Extended Display  ⌘⌥⇧W"
+        }
+        offMenuItem.isEnabled = state != .off
 
-        cfgMenuItem.title = l10n.settings()
-        langMenuItem.title = l10n.languageMenu()
-        langAutoItem.title = l10n.langAuto()
-        langAutoItem.state = (l10n.mode == .auto) ? .on : .off
-        langEnItem.state = (l10n.mode == .en) ? .on : .off
-        langZhItem.state = (l10n.mode == .zh) ? .on : .off
-        quitMenuItem.title = l10n.quit()
-
-        if !isBusy {
-            statusMenuItem.title = l10n.status(state)
-            toggleMenuItem.title = l10n.primaryToggle(state)
-            toggleMenuItem.isEnabled = true
-            offMenuItem.title = l10n.turnOff()
-            offMenuItem.isEnabled = (state != .off)
+        let a = addresses()
+        addressMenuItem.title = "Address: " + (a.ip.isEmpty ? a.name : "\(a.name)  ·  \(a.ip)")
+        let code = pairingCode
+        codeMenuItem.title = "Pairing code: " + (code.isEmpty ? "unavailable" : Pairing.format(code))
+        for (i, item) in resolutionItems.enumerated() {
+            item.state = (resolutions[i].1 == width && resolutions[i].2 == height) ? .on : .off
         }
     }
+
+    // MARK: sender process
+
+    private var senderPath: String {
+        Bundle.main.bundlePath + "/Contents/Helpers/" + MenuBarController.senderName
+    }
+
+    private func senderIsRunning() -> Bool {
+        if let p = sender, p.isRunning { return true }
+        return run("/usr/bin/pgrep", ["-x", MenuBarController.senderName]) == 0
+    }
+
+    @discardableResult
+    private func run(_ tool: String, _ args: [String]) -> Int32 {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: tool)
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return -1 }
+        p.waitUntilExit()
+        return p.terminationStatus
+    }
+
+    private func detectState() -> BridgeState {
+        guard senderIsRunning() else { return .off }
+        if let raw = try? String(contentsOfFile: statePath, encoding: .utf8),
+           raw.trimmingCharacters(in: .whitespacesAndNewlines) == "parked" {
+            return .parked
+        }
+        return .active
+    }
+
+    private func startSender() {
+        guard !senderIsRunning() else { return }
+        guard FileManager.default.isExecutableFile(atPath: senderPath) else {
+            alert("ScreenLend is incomplete", "The sender helper is missing from the app bundle:\n\(senderPath)")
+            return
+        }
+        try? FileManager.default.createDirectory(atPath: cacheDir, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: logPath, contents: nil)
+        try? FileManager.default.removeItem(atPath: statePath)
+
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: senderPath)
+        p.arguments = ["--width", "\(width)", "--height", "\(height)", "--fps", "\(fps)",
+                       "--bitrate", "\(bitrate)", "--state-file", statePath]
+        if let log = FileHandle(forWritingAtPath: logPath) {
+            p.standardOutput = log
+            p.standardError = log
+        }
+        do { try p.run() } catch {
+            alert("Could not start the display", error.localizedDescription)
+            return
+        }
+        sender = p
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in self?.checkSenderStartup() }
+    }
+
+    private func checkSenderStartup() {
+        let log = (try? String(contentsOfFile: logPath, encoding: .utf8)) ?? ""
+        if log.contains("SCREEN_CAPTURE_ACCESS=0") && !warnedAboutPermission {
+            warnedAboutPermission = true
+            alert("Screen Recording permission needed",
+                  "ScreenLend captures only its own virtual display, but macOS requires Screen Recording permission for that.\n\nAllow ScreenLend in System Settings → Privacy & Security → Screen & System Audio Recording, then start the display again.")
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                NSWorkspace.shared.open(url)
+            }
+        } else if !senderIsRunning() {
+            let tail = log.split(separator: "\n").suffix(4).joined(separator: "\n")
+            alert("The display stopped unexpectedly", tail.isEmpty ? "No log output." : tail)
+        }
+        updateUI(state: detectState())
+    }
+
+    private func signalSender(_ sig: String) {
+        run("/usr/bin/pkill", ["-\(sig)", "-x", MenuBarController.senderName])
+    }
+
+    func stopSender() {
+        signalSender("TERM")
+        sender = nil
+        try? FileManager.default.removeItem(atPath: statePath)
+    }
+
+    private func restartSenderIfRunning() {
+        guard senderIsRunning() else { return }
+        stopSender()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            self?.startSender()
+            self?.refreshSoon()
+        }
+    }
+
+    private func refreshSoon() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self = self else { return }
+            self.updateUI(state: self.detectState())
+        }
+    }
+
+    private func alert(_ title: String, _ text: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = text
+        a.runModal()
+    }
+
+    private func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    // MARK: actions
+
+    @objc func onToggle() {
+        switch detectState() {
+        case .off:    startSender()
+        case .active: signalSender("USR1")
+        case .parked: signalSender("USR2")
+        }
+        refreshSoon()
+    }
+
+    @objc func onOff() {
+        stopSender()
+        refreshSoon()
+    }
+
+    @objc func onCopyAddress() {
+        let a = addresses()
+        copy(a.ip.isEmpty ? a.name : a.ip)
+    }
+
+    @objc func onCopyCode() {
+        let code = pairingCode
+        if !code.isEmpty { copy(Pairing.format(code)) }
+    }
+
+    @objc func onNewCode() {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "Create a new pairing code?"
+        a.informativeText = "PCs paired with the current code will stop connecting until you enter the new one on them."
+        a.addButton(withTitle: "New Code")
+        a.addButton(withTitle: "Cancel")
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        do {
+            try Pairing.save(Pairing.generate())
+        } catch {
+            alert("Could not save the new code", error.localizedDescription)
+        }
+        restartSenderIfRunning()
+        updateUI(state: lastState)
+    }
+
+    @objc func onResolution(_ item: NSMenuItem) {
+        let r = resolutions[item.tag]
+        UserDefaults.standard.set(r.1, forKey: "width")
+        UserDefaults.standard.set(r.2, forKey: "height")
+        restartSenderIfRunning()
+        updateUI(state: lastState)
+    }
+
+    @objc func onQuit() {
+        NSApplication.shared.terminate(nil)
+    }
+
+    // MARK: hotkey
 
     private func registerGlobalHotKey() {
         var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -227,94 +367,39 @@ final class MenuBarController: NSObject {
             selfPtr,
             nil
         )
-
         // Cmd + Option + Shift + W (no Accessibility permission required)
-        let hotKeyID = EventHotKeyID(signature: OSType(0x43425247), id: 1) // 'CBRG'
+        let hotKeyID = EventHotKeyID(signature: OSType(0x534C4E44), id: 1) // 'SLND'
         let modifiers = UInt32(cmdKey | optionKey | shiftKey)
         RegisterEventHotKey(UInt32(kVK_ANSI_W), modifiers, hotKeyID, GetApplicationEventTarget(), 0, &hotKeyRef)
     }
+}
 
-    private func detectState() -> BridgeState {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        p.arguments = ["-x", "ChromaBridgeSender"]
-        p.standardOutput = Pipe()
-        p.standardError = Pipe()
-        do {
-            try p.run()
-            p.waitUntilExit()
-            if p.terminationStatus != 0 {
-                return .off
-            }
-        } catch {
-            return .off
-        }
-        if let raw = try? String(contentsOfFile: statePath, encoding: .utf8),
-           raw.trimmingCharacters(in: .whitespacesAndNewlines) == "parked" {
-            return .parked
-        }
-        return .active
-    }
-
-    private func refreshStatus() {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let self = self else { return }
-            let st = self.detectState()
-            DispatchQueue.main.async {
-                self.updateUI(state: st)
-            }
-        }
-    }
-
-    private func runCLI(_ subcommand: String) {
-        guard !isBusy else { return }
-        isBusy = true
-        statusMenuItem.title = l10n.switching()
-        toggleMenuItem.isEnabled = false
-        offMenuItem.isEnabled = false
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: self.cliPath)
-            p.arguments = [subcommand]
-            p.standardOutput = Pipe()
-            p.standardError = Pipe()
-            try? p.run()
-            p.waitUntilExit()
-            DispatchQueue.main.async {
-                self.isBusy = false
-                self.refreshStatus()
-            }
-        }
-    }
-
-    @objc func onToggle()   { runCLI("toggle") }
-    @objc func onOff()      { runCLI("off") }
-    @objc func onLangAuto() { l10n.mode = .auto; updateUI(state: lastState) }
-    @objc func onLangEn()   { l10n.mode = .en;   updateUI(state: lastState) }
-    @objc func onLangZh()   { l10n.mode = .zh;   updateUI(state: lastState) }
-
-    @objc func onOpenConfig() {
-        let dir = "\(NSHomeDirectory())/.config/chromabridge"
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(URL(fileURLWithPath: dir))
-    }
-
-    @objc func onQuit() {
-        NSApplication.shared.terminate(nil)
+extension MenuBarController: NSMenuDelegate {
+    func menuWillOpen(_ menu: NSMenu) {
+        updateUI(state: detectState())
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let controller = MenuBarController()
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         controller.start()
     }
+
+    // Quitting the app turns the display off: nothing keeps listening in the background.
+    func applicationWillTerminate(_ notification: Notification) {
+        controller.stopSender()
+    }
 }
 
-let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
-let delegate = AppDelegate()
-app.delegate = delegate
-app.run()
+@main
+enum ScreenLendApp {
+    static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.run()
+    }
+}
