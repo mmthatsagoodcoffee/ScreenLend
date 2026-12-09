@@ -13,7 +13,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("ScreenLend")]
 [assembly: AssemblyProduct("ScreenLend")]
 [assembly: AssemblyDescription("Lend a PC monitor to a Mac as an extended display")]
-[assembly: AssemblyVersion("0.1.0.0")]
+[assembly: AssemblyVersion("0.1.1.0")]
 
 static class Program
 {

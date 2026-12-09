@@ -331,7 +331,10 @@ sealed class Receiver
         Process p = Mpv.Start(screen);
         lock (gate) { mpv = p; }
         // If the user quits mpv while the stream is idle, unblock the socket read.
-        p.Exited += delegate { lock (gate) { if (client != null) try { client.Close(); } catch { } } };
+        // No lock here: Process raises Exited while holding its own lock, and Stop() disposes
+        // the process while holding `gate`, so taking `gate` in this handler deadlocks.
+        TcpClient current = client;
+        p.Exited += delegate { if (current != null) try { current.Close(); } catch { } };
         Stream sink = p.StandardInput.BaseStream;
         Status = Connected;
 
