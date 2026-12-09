@@ -110,7 +110,14 @@ class Flyout : Form
         int rowCount = macs.Count + 3;
         float h = CardTop + rowCount * RowH + 44;
         Size = new Size((int)(348 * s), (int)(h * s));
-        Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+        // Prefer the screen under the cursor, but never open under the lent monitor's
+        // fullscreen picture when there is another screen.
+        Screen target = Screen.FromPoint(Cursor.Position);
+        Screen[] screens = Screen.AllScreens;
+        int lent = t.ActiveScreen;
+        if (screens.Length > 1 && lent >= 0 && lent < screens.Length && target.DeviceName == screens[lent].DeviceName)
+            target = screens[lent == 0 ? 1 : 0];
+        Rectangle wa = target.WorkingArea;
         Location = new Point(wa.Right - Width - (int)(12 * s), wa.Bottom - Height - (int)(12 * s));
         t.RefreshState(false);
         hover = -1;
@@ -283,6 +290,9 @@ class Flyout : Form
 
             using (Font quitFont = new Font(small, hover == HitQuit ? FontStyle.Underline : FontStyle.Regular))
                 g.DrawString("Quit ScreenLend", quitFont, subB, quitRect, midRight);
+            if (state != Art.Off)
+                g.DrawString("Ctrl+Alt+Q takes it back", small, subB,
+                    new RectangleF((Pad - 2) * s, quitRect.Y, quitRect.X - Pad * s, quitRect.Height), midLeft);
         }
     }
 

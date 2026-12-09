@@ -13,7 +13,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("ScreenLend")]
 [assembly: AssemblyProduct("ScreenLend")]
 [assembly: AssemblyDescription("Lend a PC monitor to a Mac as an extended display")]
-[assembly: AssemblyVersion("0.2.0.0")]
+[assembly: AssemblyVersion("0.2.1.0")]
 
 static class Program
 {
@@ -61,8 +61,52 @@ static class Program
     }
 }
 
+// Shortcuts that work whatever has the focus. They exist only while a monitor is lent,
+// because that monitor may be the one with the taskbar and the tray icon on it.
+sealed class HotKeys : NativeWindow, IDisposable
+{
+    [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr hWnd, int id, uint modifiers, uint vk);
+    [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+    const uint Ctrl = 0x2, Alt = 0x1, NoRepeat = 0x4000;
+    public const int TakeBack = 1, Panel = 2;
+
+    readonly Action<int> pressed;
+    bool on;
+
+    public HotKeys(Action<int> pressed)
+    {
+        this.pressed = pressed;
+        CreateHandle(new CreateParams());
+    }
+
+    public void Enable(bool enable)
+    {
+        if (enable == on) return;
+        on = enable;
+        if (enable)
+        {
+            RegisterHotKey(Handle, TakeBack, Ctrl | Alt | NoRepeat, (uint)Keys.Q);
+            RegisterHotKey(Handle, Panel, Ctrl | Alt | NoRepeat, (uint)Keys.P);
+        }
+        else
+        {
+            UnregisterHotKey(Handle, TakeBack);
+            UnregisterHotKey(Handle, Panel);
+        }
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == 0x0312) pressed(m.WParam.ToInt32()); // WM_HOTKEY
+        base.WndProc(ref m);
+    }
+
+    public void Dispose() { Enable(false); DestroyHandle(); }
+}
+
 class Tray : ApplicationContext
 {
+    HotKeys hotKeys;
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     const string RunName = "ScreenLend";
 
@@ -96,6 +140,12 @@ class Tray : ApplicationContext
         ActiveScreen = -1;
         StatusLine = "";
         flyout = new Flyout(this);
+        hotKeys = new HotKeys(delegate(int id)
+        {
+            if (id == HotKeys.TakeBack) Stop();
+            else if (flyout.Visible) flyout.Hide();
+            else flyout.ShowNearTray();
+        });
         menu.Opening += delegate(object s, System.ComponentModel.CancelEventArgs e) { BuildMenu(); e.Cancel = false; };
         tray.ContextMenuStrip = menu;
         tray.MouseUp += delegate(object s, MouseEventArgs e)
@@ -169,6 +219,7 @@ class Tray : ApplicationContext
         }
 
         if (moved && flyout.Visible) flyout.Invalidate();
+        if (hotKeys != null) hotKeys.Enable(st != Receiver.Off);
         if (!force && st == lastStatus && light == lastLight) return;
         lastStatus = st; lastLight = light;
         int sz = Math.Max(16, SystemInformation.SmallIconSize.Width);
@@ -208,6 +259,7 @@ class Tray : ApplicationContext
 
     public void Quit()
     {
+        hotKeys.Dispose();
         receiver.Stop(); timer.Stop(); tray.Visible = false; tray.Dispose(); ExitThread();
     }
 

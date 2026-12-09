@@ -36,7 +36,7 @@ Download both files from the [latest release](../../releases/latest).
 
 ## Use
 
-- **PC:** click the tray icon, click a monitor to lend it, click it again to take it back. `Ctrl+Alt+Q` on the lent monitor also takes it back.
+- **PC:** click the tray icon, click a monitor to lend it, click it again to take it back. While a monitor is lent, `Ctrl+Alt+Q` takes it back and `Ctrl+Alt+P` opens the panel on a monitor that is still yours, from anywhere. That helps when the lent monitor is the one with the taskbar.
 - **Mac:** `⌘⌥⇧W` pauses and resumes the display without losing window positions. Quitting the app removes the display.
 - **More Macs:** tray icon → right-click → **Pair with a Mac…**. Each Mac has its own code.
 - **Display size:** Mac menu → Display Size. Pick the resolution of the PC monitor.
