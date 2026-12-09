@@ -2,6 +2,14 @@
 
 All notable changes to ChromaBridge will be documented in this file.
 
+## [0.2.1] - 2026-12-09
+
+### Fixed (Zero-Backlog Latency Under Continuous High-FPS Content)
+- **macOS Kernel-Level Zero-Backlog TCP Guard (`Server.swift`)**: Reduced `SO_SNDBUF` from `512 KB` to `64 KB` and added macOS `SO_NWRITE` kernel send-queue inspection (`16 KB` threshold) plus `maxPendingPackets = 2`. Previously, continuous 75 Hz repaints (e.g. spreadsheets, animated web tabs, or video) on a `75.000 Hz` virtual display feeding a `74.97 Hz` Windows VSync consumer could silently accumulate hundreds of small P-frames inside the `512 KB` socket buffer without triggering frame drops, building up 1+ seconds of FIFO lag.
+- **Keyframe Storm Protection (`Server.swift`)**: Prevented congested P-frame drops from repeatedly spamming full 4:4:4 IDR keyframes while the socket is still backed up; recovery IDR requests now wait for the send queue to drain (`needKeyFrameOnDrain`) with a `250 ms` cooldown.
+- **Windows `mpv` Demuxer Queue Cap (`windows/main.go`)**: Added `--demuxer-max-bytes=64KiB --demuxer-max-back-bytes=0` alongside `--no-cache` so `mpv` cannot silently buffer up to its default `150 MiB` demuxer limit in FIFO `--untimed` mode.
+- **macOS Sender Scheduling Priority (`cli/chromabridge`)**: Disabled zsh `BG_NICE` (`setopt NO_BG_NICE`) so backgrounded `ChromaBridgeSender` runs at normal `nice = 0` instead of being deprioritized to `nice = +5`.
+
 ## [0.2.0] - 2026-12-05
 
 ### Improved (Smoothness & Frame Pacing)

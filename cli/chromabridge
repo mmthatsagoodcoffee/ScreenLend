@@ -3,6 +3,7 @@
 # Usage: chromabridge {init|mac|win|toggle|off|status|menu|doctor}
 
 set -euo pipefail
+setopt NO_BG_NICE
 
 readonly SCRIPT_ROOT="${0:A:h:h}"
 readonly CONFIG_DIR="${HOME}/.config/chromabridge"

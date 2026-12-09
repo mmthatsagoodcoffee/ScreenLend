@@ -121,6 +121,8 @@ func main() {
 			"--no-cache",
 			"--stream-buffer-size=4k",
 			"--demuxer-readahead-secs=0",
+			"--demuxer-max-bytes=64KiB",
+			"--demuxer-max-back-bytes=0",
 			"--demuxer-lavf-format=hevc",
 			"--demuxer-lavf-o=probesize=4096,analyzeduration=0,fflags=nobuffer+flush_packets",
 			"--vo=gpu",

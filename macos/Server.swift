@@ -11,8 +11,15 @@ final class StreamServer {
     private let sendQueue = DispatchQueue(label: "io.chromabridge.send", qos: .userInteractive)
     private var acceptThread: Thread?
     private var running = false
+    private static let socketSendBufferBytes: Int32 = 64 * 1024
+    private static let maxPendingPackets = 2
+    private static let maxKernelUnsentBytes: Int32 = 16 * 1024
+    private static let keyFrameRequestCooldownSec: CFAbsoluteTime = 0.25
+
     private var pendingPackets = 0
     private var waitingForKeyFrame = false
+    private var needKeyFrameOnDrain = false
+    private var lastKeyFrameRequestTime: CFAbsoluteTime = 0
     private(set) var bytesSentTotal: UInt64 = 0
     private(set) var framesSentTotal: UInt64 = 0
     private(set) var droppedFramesTotal: UInt64 = 0
@@ -97,7 +104,7 @@ final class StreamServer {
             setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
             var serviceType: Int32 = NET_SERVICE_TYPE_VI
             setsockopt(cfd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &serviceType, socklen_t(MemoryLayout<Int32>.size))
-            var sndBuf: Int32 = 512 * 1024
+            var sndBuf: Int32 = StreamServer.socketSendBufferBytes
             setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
             var tv = timeval(tv_sec: 2, tv_usec: 0)
             setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
@@ -111,7 +118,9 @@ final class StreamServer {
             let oldFD = clientFD
             clientFD = cfd
             waitingForKeyFrame = true
+            needKeyFrameOnDrain = false
             pendingPackets = 0
+            lastKeyFrameRequestTime = 0
             stateLock.unlock()
 
             if oldFD >= 0 {
@@ -124,24 +133,49 @@ final class StreamServer {
         }
     }
 
+    private func kernelUnsentBytes(fd: Int32) -> Int32 {
+        var unsent: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        if getsockopt(fd, SOL_SOCKET, SO_NWRITE, &unsent, &len) == 0 {
+            return unsent
+        }
+        return 0
+    }
+
     func sendFrame(_ data: Data, isKeyFrame: Bool, requestKeyFrame: @escaping () -> Void) {
         stateLock.lock()
         guard clientFD >= 0 else {
             stateLock.unlock()
             return
         }
+        let now = CFAbsoluteTimeGetCurrent()
+        let unsent = kernelUnsentBytes(fd: clientFD)
+        let congested = (pendingPackets >= StreamServer.maxPendingPackets) || (unsent > StreamServer.maxKernelUnsentBytes)
+
         if waitingForKeyFrame {
             if !isKeyFrame {
+                let shouldReq = !congested && (needKeyFrameOnDrain || (now - lastKeyFrameRequestTime) >= StreamServer.keyFrameRequestCooldownSec)
+                if shouldReq {
+                    needKeyFrameOnDrain = false
+                    lastKeyFrameRequestTime = now
+                }
+                stateLock.unlock()
+                if shouldReq { requestKeyFrame() }
+                return
+            }
+            if congested {
+                droppedFramesTotal += 1
+                needKeyFrameOnDrain = true
                 stateLock.unlock()
                 return
             }
             waitingForKeyFrame = false
-        }
-        if pendingPackets >= 4 && !isKeyFrame {
+            needKeyFrameOnDrain = false
+        } else if congested {
             droppedFramesTotal += 1
             waitingForKeyFrame = true
+            needKeyFrameOnDrain = true
             stateLock.unlock()
-            requestKeyFrame()
             return
         }
         pendingPackets += 1
