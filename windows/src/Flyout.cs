@@ -79,6 +79,33 @@ class Flyout : Form
     RectangleF cardRect, quitRect;
     int hover = -1;
     public DateTime HiddenAt = DateTime.MinValue;
+    bool? forceLight;
+
+    // Draws the panel into a PNG at 2x, without showing it. Used for the README pictures
+    // (ScreenLend.exe --render-panel), together with Tray's sample state.
+    public void RenderTo(string path, bool light, List<MacEntry> sampleMacs)
+    {
+        forceLight = light;
+        macs = sampleMacs;
+        s = 2f;
+        int w = (int)(348 * s), h = (int)((CardTop + (macs.Count + 3) * RowH + 44) * s);
+        ClientSize = new Size(w, h);
+        using (Bitmap flat = new Bitmap(w, h))
+        using (Bitmap rounded = new Bitmap(w, h))
+        {
+            flat.SetResolution(192, 192);
+            using (Graphics g = Graphics.FromImage(flat)) OnPaint(new PaintEventArgs(g, new Rectangle(0, 0, w, h)));
+            using (Graphics g = Graphics.FromImage(rounded))
+            using (GraphicsPath clip = Art.Rounded(new RectangleF(0, 0, w, h), 9 * s))
+            using (TextureBrush tb = new TextureBrush(flat))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+                g.FillPath(tb, clip);
+            }
+            rounded.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+        }
+    }
 
     public Flyout(Tray tray)
     {
@@ -184,7 +211,7 @@ class Flyout : Form
     protected override void OnPaint(PaintEventArgs e)
     {
         Graphics g = e.Graphics;
-        Palette p = Palette.For(Theme.LightApps());
+        Palette p = Palette.For(forceLight.HasValue ? forceLight.Value : Theme.LightApps());
         g.Clear(p.Bg);
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;

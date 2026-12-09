@@ -26,6 +26,18 @@ static class Program
         if (args.Length == 3 && args[0] == "--write-png") { Art.WritePng(args[1], int.Parse(args[2])); return 0; }
         if (args.Length == 1 && args[0] == "--self-test") return SelfTest.Run();
         if (args.Length == 6 && args[0] == "--run") return RunHeadless(args);
+        if (args.Length == 3 && args[0] == "--render-panel")
+        {
+            // README pictures: the panel with sample data, in the light or dark palette.
+            List<MacEntry> sample = new List<MacEntry>();
+            foreach (string host in new string[] { "studio-macbook.local", "travel-macbook.local" })
+            {
+                MacEntry m = new MacEntry(); m.Host = host; sample.Add(m);
+            }
+            using (Flyout f = new Flyout(new Tray(sample[0].Host, Screen.AllScreens.Length > 1 ? 1 : 0)))
+                f.RenderTo(args[1], args[2] == "light", sample);
+            return 0;
+        }
         bool created;
         using (new Mutex(true, "ScreenLend.SingleInstance", out created))
         {
@@ -131,8 +143,20 @@ class Tray : ApplicationContext
 
     public bool StayAvailable
     {
-        get { return Settings.StayAvailable; }
+        get { return sampleHost != null || Settings.StayAvailable; }
         set { Settings.StayAvailable = value; }
+    }
+
+    // Sample state for --render-panel: connected to one Mac, nothing running.
+    readonly string sampleHost;
+
+    public Tray(string sampleHost, int sampleScreen)
+    {
+        this.sampleHost = sampleHost;
+        State = Art.Connected;
+        ActiveScreen = sampleScreen;
+        StatusLine = "Connected to " + sampleHost;
+        ProblemLabel = "";
     }
 
     public Tray(bool showPanel)
@@ -254,7 +278,7 @@ class Tray : ApplicationContext
         RefreshState(true);
     }
 
-    public string ConnectedHost { get { return receiver.ConnectedHost; } }
+    public string ConnectedHost { get { return sampleHost ?? receiver.ConnectedHost; } }
     public string BadCodeHost { get { return receiver.BadCodeHost; } }
 
     public void Quit()
@@ -333,7 +357,7 @@ class Tray : ApplicationContext
 
     public bool Autostart
     {
-        get { using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey)) { return k != null && k.GetValue(RunName) != null; } }
+        get { if (sampleHost != null) return true; using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey)) { return k != null && k.GetValue(RunName) != null; } }
         set
         {
             using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey, true))
