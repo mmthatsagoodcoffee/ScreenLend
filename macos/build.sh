@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="${ROOT}/macos"
 OUT="${ROOT}/build"
 APP="${OUT}/ScreenLend.app"
-VERSION="${SCREENLEND_VERSION:-0.1.0}"
+VERSION="${SCREENLEND_VERSION:-0.2.0}"
 
 rm -rf "${APP}"
 mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Helpers" "${APP}/Contents/Resources"

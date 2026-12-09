@@ -4,13 +4,19 @@ import CryptoKit
 
 /// Serves the encoded stream to one authenticated client at a time.
 /// A client must prove it holds the pairing key before any video is sent,
-/// and every frame is sealed with AES-256-GCM (docs/PROTOCOL.md).
+/// and every record in both directions is sealed with AES-256-GCM (docs/PROTOCOL.md).
+/// After the handshake the PC reports its monitors and the Mac may ask it to show
+/// the picture on one of them.
 final class StreamServer {
     private let bindHost: String
     private let port: UInt16
     private let pairingKey: SymmetricKey
     private var cipher: RecordCipher?
     private let onClientConnected: () -> Void
+    private let onMonitors: (PCMonitorList?) -> Void
+    private var clientGeneration: UInt64 = 0
+    private var pendingHandshakes = 0
+    private static let maxPendingHandshakes = 8
     private var listenFD: Int32 = -1
     private var clientFD: Int32 = -1
     private let stateLock = NSLock()
@@ -35,10 +41,15 @@ final class StreamServer {
     private(set) var framesSentTotal: UInt64 = 0
     private(set) var droppedFramesTotal: UInt64 = 0
 
-    init(bindHost: String = "0.0.0.0", port: UInt16, pairingKey: SymmetricKey, onClientConnected: @escaping () -> Void) {
+    /// onClientConnected: a key frame is wanted (new viewer, or the viewer restarted its player).
+    /// onMonitors: the viewer's monitor list changed; nil when the viewer is gone.
+    init(bindHost: String = "0.0.0.0", port: UInt16, pairingKey: SymmetricKey,
+         onMonitors: @escaping (PCMonitorList?) -> Void = { _ in },
+         onClientConnected: @escaping () -> Void) {
         self.bindHost = bindHost
         self.port = port
         self.pairingKey = pairingKey
+        self.onMonitors = onMonitors
         self.onClientConnected = onClientConnected
     }
 
@@ -126,33 +137,101 @@ final class StreamServer {
             inet_ntop(AF_INET, &ipAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
             let ipStr = String(cString: ipBuf)
 
-            // Nothing is sent, and the current viewer is kept, until this peer proves it holds the pairing key.
-            guard let streamKey = handshake(fd: cfd) else {
-                fputs("[server] rejected \(ipStr): pairing handshake failed\n", stderr)
-                Darwin.shutdown(cfd, SHUT_RDWR)
+            // The handshake and everything this peer sends later are handled on its own thread,
+            // so a stalled or hostile connection cannot delay the next one.
+            stateLock.lock()
+            let tooMany = pendingHandshakes >= StreamServer.maxPendingHandshakes
+            if !tooMany { pendingHandshakes += 1 }
+            stateLock.unlock()
+            if tooMany {
                 Darwin.close(cfd)
                 continue
             }
+            let t = Thread { [weak self] in self?.serve(fd: cfd, peer: ipStr) }
+            t.name = "ScreenLend.Client"
+            t.start()
+        }
+    }
 
-            stateLock.lock()
-            let oldFD = clientFD
-            clientFD = cfd
-            cipher = RecordCipher(key: streamKey)
-            waitingForKeyFrame = true
-            needKeyFrameOnDrain = false
-            pendingPackets = 0
-            congestedStreak = 0
-            lastKeyFrameSentTime = 0
-            lastKeyFrameRequestTime = 0
+    private func serve(fd cfd: Int32, peer ipStr: String) {
+        // Nothing is sent, and the current viewer is kept, until this peer proves it holds the pairing key.
+        let keys = handshake(fd: cfd)
+        stateLock.lock()
+        pendingHandshakes -= 1
+        guard let keys = keys, running else {
             stateLock.unlock()
+            fputs("[server] rejected \(ipStr): pairing handshake failed\n", stderr)
+            Darwin.shutdown(cfd, SHUT_RDWR)
+            Darwin.close(cfd)
+            return
+        }
+        // The PC may stay silent for hours after its monitor list.
+        var noTimeout = timeval(tv_sec: 0, tv_usec: 0)
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &noTimeout, socklen_t(MemoryLayout<timeval>.size))
 
-            if oldFD >= 0 {
-                Darwin.shutdown(oldFD, SHUT_RDWR)
-                Darwin.close(oldFD)
+        let oldFD = clientFD
+        clientFD = cfd
+        clientGeneration += 1
+        let generation = clientGeneration
+        cipher = RecordCipher(key: keys.send)
+        waitingForKeyFrame = true
+        needKeyFrameOnDrain = false
+        pendingPackets = 0
+        congestedStreak = 0
+        lastKeyFrameSentTime = 0
+        lastKeyFrameRequestTime = 0
+        stateLock.unlock()
+
+        if oldFD >= 0 {
+            Darwin.shutdown(oldFD, SHUT_RDWR)
+            Darwin.close(oldFD)
+        }
+
+        fputs("[server] client authenticated from \(ipStr)\n", stderr)
+        onClientConnected()
+
+        readControl(fd: cfd, cipher: RecordCipher(key: keys.receive))
+
+        stateLock.lock()
+        let stillCurrent = clientGeneration == generation
+        if stillCurrent && clientFD == cfd {
+            clientFD = -1
+            waitingForKeyFrame = true
+            Darwin.shutdown(cfd, SHUT_RDWR)
+            Darwin.close(cfd)
+            fputs("[server] client disconnected\n", stderr)
+        }
+        stateLock.unlock()
+        if stillCurrent { onMonitors(nil) }
+    }
+
+    /// Reads the PC's records until the connection ends or one fails authentication.
+    private func readControl(fd: Int32, cipher: RecordCipher) {
+        while true {
+            guard let header = readFull(fd: fd, count: 4) else { return }
+            let len = header.reduce(0) { ($0 << 8) | Int($1) }
+            guard len >= 1, len <= Wire.maxPcRecord, let body = readFull(fd: fd, count: len + 16),
+                  let record = cipher.open(header: header, body: body) else { return }
+            if record.type == Wire.typeMonitors, let list = PCMonitorList.parse(record.payload) {
+                fputs("[server] PC monitors: \(list.monitors.count), showing on \(list.current.map(String.init) ?? "none")\n", stderr)
+                onMonitors(list)
+                // The PC may have restarted its player on another monitor; it needs a key frame to start from.
+                onClientConnected()
             }
+        }
+    }
 
-            fputs("[server] client authenticated from \(ipStr)\n", stderr)
-            onClientConnected()
+    /// Asks the PC to show the picture on one of the monitors it reported.
+    func sendShow(monitor index: Int) {
+        guard index >= 0, index < 255 else { return }
+        stateLock.lock()
+        let targetFD = clientFD
+        let targetCipher = cipher
+        stateLock.unlock()
+        guard targetFD >= 0 else { return }
+        sendQueue.async { [weak self] in
+            guard let self = self, let sealed = targetCipher?.seal(type: Wire.typeShow, Data([UInt8(index)])) else { return }
+            _ = self.writeAll(fd: targetFD, data: sealed)
         }
     }
 
@@ -170,8 +249,8 @@ final class StreamServer {
         return Data(buf)
     }
 
-    /// Mutual proof of the pairing key. Returns the per-connection stream key, or nil.
-    private func handshake(fd: Int32) -> SymmetricKey? {
+    /// Mutual proof of the pairing key. Returns the per-connection keys for each direction, or nil.
+    private func handshake(fd: Int32) -> (send: SymmetricKey, receive: SymmetricKey)? {
         var tv = timeval(tv_sec: 3, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
@@ -183,7 +262,8 @@ final class StreamServer {
 
         guard let clientTag = readFull(fd: fd, count: 32),
               Wire.clientTagIsValid(clientTag, key: pairingKey, clientNonce: clientNonce, serverNonce: serverNonce) else { return nil }
-        return Wire.streamKey(key: pairingKey, clientNonce: clientNonce, serverNonce: serverNonce)
+        return (Wire.directionKey(Wire.macToPcLabel, key: pairingKey, clientNonce: clientNonce, serverNonce: serverNonce),
+                Wire.directionKey(Wire.pcToMacLabel, key: pairingKey, clientNonce: clientNonce, serverNonce: serverNonce))
     }
 
     private func kernelUnsentBytes(fd: Int32) -> Int32 {
@@ -253,7 +333,7 @@ final class StreamServer {
         sendQueue.async { [weak self] in
             guard let self = self else { return }
             var ok = false
-            if let sealed = targetCipher?.seal(data) {
+            if let sealed = targetCipher?.seal(type: Wire.typeVideo, data) {
                 ok = self.writeAll(fd: targetFD, data: sealed)
             }
             self.stateLock.lock()

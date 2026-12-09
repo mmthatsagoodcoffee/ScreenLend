@@ -15,6 +15,8 @@ final class MenuBarController: NSObject {
     private let cacheDir = "\(NSHomeDirectory())/.cache/screenlend"
     private var statePath: String { "\(cacheDir)/state" }
     private var logPath: String { "\(cacheDir)/sender.log" }
+    private var monitorsPath: String { "\(cacheDir)/monitors" }
+    private var controlPath: String { "\(cacheDir)/control" }
 
     private var statusItem: NSStatusItem!
     private var statusMenuItem: NSMenuItem!
@@ -23,6 +25,10 @@ final class MenuBarController: NSObject {
     private var addressMenuItem: NSMenuItem!
     private var codeMenuItem: NSMenuItem!
     private var resolutionItems: [NSMenuItem] = []
+    private var extendItem: NSMenuItem!
+    private var mirrorItem: NSMenuItem!
+    private var pcMonitorItem: NSMenuItem!
+    private var pcMonitorMenu: NSMenu!
     private var hotKeyRef: EventHotKeyRef?
     private var pollTimer: Timer?
     private var sender: Process?
@@ -50,6 +56,8 @@ final class MenuBarController: NSObject {
     private var bitrate: Int {
         let v = UserDefaults.standard.integer(forKey: "bitrate"); return v > 0 ? v : 20
     }
+
+    private var mirror: Bool { UserDefaults.standard.bool(forKey: "mirror") }
 
     private var pairingCode: String {
         (try? Pairing.loadOrCreate()) ?? ""
@@ -128,6 +136,25 @@ final class MenuBarController: NSObject {
         let resItem = NSMenuItem(title: "Display Size", action: nil, keyEquivalent: "")
         resItem.submenu = resMenu
         menu.addItem(resItem)
+
+        let modeMenu = NSMenu()
+        extendItem = NSMenuItem(title: "Extend (separate desktop)", action: #selector(onMode(_:)), keyEquivalent: "")
+        extendItem.target = self
+        extendItem.tag = 0
+        modeMenu.addItem(extendItem)
+        mirrorItem = NSMenuItem(title: "Mirror this Mac's screen", action: #selector(onMode(_:)), keyEquivalent: "")
+        mirrorItem.target = self
+        mirrorItem.tag = 1
+        modeMenu.addItem(mirrorItem)
+        let modeItem = NSMenuItem(title: "Mode", action: nil, keyEquivalent: "")
+        modeItem.submenu = modeMenu
+        menu.addItem(modeItem)
+
+        pcMonitorMenu = NSMenu()
+        pcMonitorMenu.autoenablesItems = false
+        pcMonitorItem = NSMenuItem(title: "Show on PC Monitor", action: nil, keyEquivalent: "")
+        pcMonitorItem.submenu = pcMonitorMenu
+        menu.addItem(pcMonitorItem)
         menu.addItem(NSMenuItem.separator())
 
         let quit = NSMenuItem(title: "Quit ScreenLend", action: #selector(onQuit), keyEquivalent: "q")
@@ -161,14 +188,14 @@ final class MenuBarController: NSObject {
         }
         switch state {
         case .active:
-            statusMenuItem.title = "● Extended display on"
+            statusMenuItem.title = mirror ? "● Mirrored display on" : "● Extended display on"
             toggleMenuItem.title = "Pause Display (keep windows)  ⌘⌥⇧W"
         case .parked:
             statusMenuItem.title = "◐ Display paused"
             toggleMenuItem.title = "Resume Display  ⌘⌥⇧W"
         case .off:
             statusMenuItem.title = "○ Display off"
-            toggleMenuItem.title = "Start Extended Display  ⌘⌥⇧W"
+            toggleMenuItem.title = (mirror ? "Start Mirrored Display" : "Start Extended Display") + "  ⌘⌥⇧W"
         }
         offMenuItem.isEnabled = state != .off
 
@@ -179,6 +206,49 @@ final class MenuBarController: NSObject {
         for (i, item) in resolutionItems.enumerated() {
             item.state = (resolutions[i].1 == width && resolutions[i].2 == height) ? .on : .off
         }
+        extendItem.state = mirror ? .off : .on
+        mirrorItem.state = mirror ? .on : .off
+        rebuildPCMonitorMenu(state: state)
+    }
+
+    /// The monitors of the connected PC, as the sender last reported them (see writeMonitors in main.swift).
+    private func pcMonitors() -> (current: Int?, titles: [String]) {
+        guard let raw = try? String(contentsOfFile: monitorsPath, encoding: .utf8) else { return (nil, []) }
+        var current: Int?
+        var titles: [String] = []
+        for line in raw.split(separator: "\n") {
+            if line.hasPrefix("current=") { current = Int(line.dropFirst(8)); continue }
+            let f = line.split(separator: "\t", maxSplits: 3, omittingEmptySubsequences: false)
+            guard f.count == 4 else { continue }
+            let name = f[3].isEmpty ? "Display \(titles.count + 1)" : String(f[3])
+            titles.append("\(name) (\(f[0]) × \(f[1]))" + (f[2] == "1" ? ", main" : ""))
+        }
+        return (current, titles)
+    }
+
+    private func rebuildPCMonitorMenu(state: BridgeState) {
+        pcMonitorMenu.removeAllItems()
+        let pc = state == .active ? pcMonitors() : (current: nil, titles: [])
+        if pc.titles.isEmpty {
+            let none = NSMenuItem(title: state == .active ? "No PC connected" : "Start the display first", action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            pcMonitorMenu.addItem(none)
+            return
+        }
+        for (i, title) in pc.titles.enumerated() {
+            let item = NSMenuItem(title: title, action: #selector(onPCMonitor(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = i
+            item.state = pc.current == i ? .on : .off
+            pcMonitorMenu.addItem(item)
+        }
+    }
+
+    /// Hands one command to the running sender (it reads the control file on SIGHUP).
+    private func sendControl(_ command: String) {
+        guard senderIsRunning() else { return }
+        try? (command + "\n").write(toFile: controlPath, atomically: true, encoding: .utf8)
+        signalSender("HUP")
     }
 
     // MARK: sender process
@@ -222,11 +292,15 @@ final class MenuBarController: NSObject {
         try? FileManager.default.createDirectory(atPath: cacheDir, withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: logPath, contents: nil)
         try? FileManager.default.removeItem(atPath: statePath)
+        try? FileManager.default.removeItem(atPath: monitorsPath)
+        try? FileManager.default.removeItem(atPath: controlPath)
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: senderPath)
         p.arguments = ["--width", "\(width)", "--height", "\(height)", "--fps", "\(fps)",
-                       "--bitrate", "\(bitrate)", "--state-file", statePath]
+                       "--bitrate", "\(bitrate)", "--state-file", statePath,
+                       "--mirror", mirror ? "1" : "0",
+                       "--monitors-file", monitorsPath, "--control-file", controlPath]
         if let log = FileHandle(forWritingAtPath: logPath) {
             p.standardOutput = log
             p.standardError = log
@@ -263,6 +337,7 @@ final class MenuBarController: NSObject {
         signalSender("TERM")
         sender = nil
         try? FileManager.default.removeItem(atPath: statePath)
+        try? FileManager.default.removeItem(atPath: monitorsPath)
     }
 
     private func restartSenderIfRunning() {
@@ -343,6 +418,20 @@ final class MenuBarController: NSObject {
         UserDefaults.standard.set(r.2, forKey: "height")
         restartSenderIfRunning()
         updateUI(state: lastState)
+    }
+
+    // Switches live: the display and the PC's connection stay up.
+    @objc func onMode(_ item: NSMenuItem) {
+        let wantMirror = item.tag == 1
+        guard wantMirror != mirror else { return }
+        UserDefaults.standard.set(wantMirror, forKey: "mirror")
+        sendControl("mirror=\(wantMirror ? 1 : 0)")
+        updateUI(state: lastState)
+    }
+
+    @objc func onPCMonitor(_ item: NSMenuItem) {
+        sendControl("show=\(item.tag)")
+        refreshSoon()
     }
 
     @objc func onQuit() {

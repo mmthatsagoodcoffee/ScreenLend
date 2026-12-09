@@ -6,6 +6,7 @@ final class VirtualDisplayManager {
     private(set) var displayID: CGDirectDisplayID = 0
     private var savedActiveOrigin: CGPoint?
     private(set) var isParked = false
+    private(set) var isMirroring = false
     let logicalWidth: Int
     let logicalHeight: Int
     let hiDPI: Bool
@@ -67,7 +68,8 @@ final class VirtualDisplayManager {
     /// Keeps all macOS windows intact on the virtual display while leaving the right edge
     /// completely unobstructed for cross-machine cursor tools (e.g., Deskflow).
     func park() {
-        guard displayID != 0, !isParked else { return }
+        // A mirrored display has no place of its own on the desktop, so there is nothing to move.
+        guard displayID != 0, !isParked, !isMirroring else { return }
         let currentBounds = CGDisplayBounds(displayID)
         savedActiveOrigin = currentBounds.origin
 
@@ -105,9 +107,35 @@ final class VirtualDisplayManager {
         }
     }
 
+    /// Mirror: the virtual display shows the same picture as the Mac's main display.
+    /// Extend: it is a separate desktop again. Lasts for this login session only.
+    @discardableResult
+    func setMirroring(_ on: Bool) -> Bool {
+        guard displayID != 0 else { return false }
+        if on == isMirroring { return true }
+        let main = CGMainDisplayID()
+        if on && main == displayID {
+            fputs("[display] cannot mirror: the ScreenLend display is the main display\n", stderr)
+            return false
+        }
+        if on { unpark() }
+        var cfg: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&cfg) == .success, let c = cfg else { return false }
+        CGConfigureDisplayMirrorOfDisplay(c, displayID, on ? main : kCGNullDirectDisplay)
+        guard CGCompleteDisplayConfiguration(c, .forSession) == .success else {
+            CGCancelDisplayConfiguration(c)
+            fputs("[display] could not switch to \(on ? "mirror" : "extend")\n", stderr)
+            return false
+        }
+        isMirroring = on
+        fputs("[display] \(on ? "mirroring main display \(main)" : "extended display")\n", stderr)
+        return true
+    }
+
     func stop() {
         display = nil
         displayID = 0
         isParked = false
+        isMirroring = false
     }
 }

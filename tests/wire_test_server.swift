@@ -4,7 +4,8 @@
 //   swiftc -O macos/Crypto.swift macos/Server.swift tests/wire_test_server.swift -o /tmp/wire_test
 //   /tmp/wire_test <pairing-code> <port> <frames>
 //
-// Pair it with tests/wire_test_client.py, which checks every record.
+// Pair it with tests/wire_test_client.py, which checks every record. The client reports two
+// monitors; this side checks that list and answers with SHOW 1, which the client expects.
 import Foundation
 
 @main
@@ -24,7 +25,18 @@ enum WireTest {
             exit(2)
         }
         let connected = DispatchSemaphore(value: 0)
-        let server = StreamServer(bindHost: "127.0.0.1", port: port, pairingKey: Pairing.key(fromCode: code)) {
+        let expected = PCMonitorList(current: 0, monitors: [
+            PCMonitor(width: 2560, height: 1440, primary: true, name: "Display 1"),
+            PCMonitor(width: 1920, height: 1080, primary: false, name: "Büro 2")
+        ])
+        let lock = NSLock()
+        var monitorsOK = false
+        var server: StreamServer!
+        server = StreamServer(bindHost: "127.0.0.1", port: port, pairingKey: Pairing.key(fromCode: code), onMonitors: { list in
+            guard let list = list else { return }
+            lock.lock(); monitorsOK = (list == expected); lock.unlock()
+            server.sendShow(monitor: 1)
+        }) {
             connected.signal()
         }
         do { try server.start() } catch { fputs("start failed: \(error)\n", stderr); exit(1) }
@@ -36,7 +48,9 @@ enum WireTest {
             usleep(15_000)
         }
         sleep(1)
-        print("SENT frames=\(server.framesSentTotal) dropped=\(server.droppedFramesTotal)")
+        lock.lock(); let ok = monitorsOK; lock.unlock()
+        print("SENT frames=\(server.framesSentTotal) dropped=\(server.droppedFramesTotal) monitors=\(ok ? "ok" : "MISSING OR WRONG")")
         server.stop()
+        exit(ok ? 0 : 1)
     }
 }

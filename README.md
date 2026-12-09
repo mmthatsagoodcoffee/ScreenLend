@@ -40,6 +40,8 @@ Download both files from the [latest release](../../releases/latest).
 - **Mac:** `⌘⌥⇧W` pauses and resumes the display without losing window positions. Quitting the app removes the display.
 - **More Macs:** tray icon → right-click → **Pair with a Mac…**. Each Mac has its own code.
 - **Display size:** Mac menu → Display Size. Pick the resolution of the PC monitor.
+- **Extend or mirror:** Mac menu → Mode. Extend gives the Mac a separate desktop on the PC monitor; Mirror shows the Mac's own screen there. It switches while the display is on.
+- **Pick the PC monitor from the Mac:** Mac menu → Show on PC Monitor lists the connected PC's monitors; choose one to move the picture there.
 
 There is no keyboard or mouse sharing: the Mac's own keyboard and pointer work on the lent display, as on any second monitor.
 
@@ -49,6 +51,7 @@ There is no keyboard or mouse sharing: the Mac's own keyboard and pointer work o
 Mac: virtual display -> capture (only when pixels change) -> HEVC 4:4:4 hardware encode
        -> AES-256-GCM records over TCP :48100
 PC:  tray app authenticates, decrypts -> mpv (GPU decode, borderless fullscreen on the chosen monitor)
+     and reports its monitors back, so the Mac can choose one
 ```
 
 The connection and its limits are specified in [docs/PROTOCOL.md](docs/PROTOCOL.md). Security notes are in [SECURITY.md](SECURITY.md).
