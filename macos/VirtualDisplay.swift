@@ -12,16 +12,19 @@ final class VirtualDisplayManager {
     let hiDPI: Bool
     let refreshRate: Double
     let displayName: String
+    /// 1 for the first ScreenLend display, 2 for the second: macOS tells them apart by it.
+    let serial: UInt32
 
     var pixelWidth: Int { hiDPI ? logicalWidth * 2 : logicalWidth }
     var pixelHeight: Int { hiDPI ? logicalHeight * 2 : logicalHeight }
 
-    init(width: Int, height: Int, refreshRate: Double, hiDPI: Bool, name: String = "ScreenLend") {
+    init(width: Int, height: Int, refreshRate: Double, hiDPI: Bool, name: String = "ScreenLend", serial: UInt32 = 1) {
         self.logicalWidth = width
         self.logicalHeight = height
         self.refreshRate = refreshRate
         self.hiDPI = hiDPI
         self.displayName = name
+        self.serial = max(1, serial)
     }
 
     func start() throws {
@@ -29,7 +32,7 @@ final class VirtualDisplayManager {
         desc.name = displayName
         desc.vendorID = 0x534C // "SL" (ScreenLend)
         desc.productID = hiDPI ? 0x4442 : 0x4441
-        desc.serialNum = 0x0001
+        desc.serialNum = serial
         desc.maxPixelsWide = UInt32(pixelWidth)
         desc.maxPixelsHigh = UInt32(pixelHeight)
         // Standard 24-inch 16:9 physical size (527mm x 296mm)
@@ -74,7 +77,8 @@ final class VirtualDisplayManager {
         savedActiveOrigin = currentBounds.origin
 
         let mainBounds = CGDisplayBounds(CGMainDisplayID())
-        let parkX = Int32(mainBounds.minX) - Int32(logicalWidth)
+        // Each ScreenLend display parks in its own spot, side by side.
+        let parkX = Int32(mainBounds.minX) - Int32(logicalWidth) * Int32(serial)
         let parkY = Int32(mainBounds.maxY)
 
         var cfg: CGDisplayConfigRef?

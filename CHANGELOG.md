@@ -1,6 +1,13 @@
 # Changelog
 
-Both apps must run the same minor version: 0.1.x and 0.2.x do not connect to each other. Pairing codes carry over between versions.
+0.1.x does not connect to later versions. 0.2.x and 0.3.x connect to each other, but lending two monitors needs 0.3 on both sides. Pairing codes carry over between versions.
+
+## 0.3.0
+
+- **Lend two monitors to one Mac.** On the Mac choose Displays → Two displays; on the PC click a second monitor. The first monitor you lend shows the Mac's first display, the second its second display. Click either one to take just that one back; `Ctrl+Alt+Q` takes both.
+- The Mac's "Show on PC Monitor" menu has a section per display. A request to move a display onto a monitor the other display is using is ignored.
+- "Stay available to the Mac" remembers every monitor that was lent.
+- The second display uses TCP port 48101, with the same pairing and encryption as the first.
 
 ## 0.2.2
 

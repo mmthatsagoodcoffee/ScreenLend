@@ -142,9 +142,11 @@ class Flyout : Form
         // covers that monitor, so the panel stays where the click was.
         Screen target = Screen.FromPoint(Cursor.Position);
         Screen[] screens = Screen.AllScreens;
-        int lent = t.ActiveScreen;
-        if (t.State == Art.Connected && screens.Length > 1 && lent >= 0 && lent < screens.Length && target.DeviceName == screens[lent].DeviceName)
-            target = screens[lent == 0 ? 1 : 0];
+        int under = -1;
+        for (int i = 0; i < screens.Length; i++) if (screens[i].DeviceName == target.DeviceName) under = i;
+        if (under >= 0 && t.ScreenState(under) == Art.Connected)
+            for (int i = screens.Length - 1; i >= 0; i--)
+                if (t.ScreenState(i) != Art.Connected) target = screens[i];
         Rectangle wa = target.WorkingArea;
         Location = new Point(wa.Right - Width - (int)(12 * s), wa.Bottom - Height - (int)(12 * s));
         t.RefreshState(false);
@@ -250,7 +252,8 @@ class Flyout : Form
             for (int i = 0; i < monRects.Count && i < all.Length; i++)
             {
                 RectangleF r = monRects[i];
-                bool active = state != Art.Off && i == t.ActiveScreen;
+                int mine = t.ScreenState(i);
+                bool active = mine != Art.Off;
                 using (GraphicsPath path = Art.Rounded(r, 10 * s))
                 {
                     using (SolidBrush fill = new SolidBrush(active ? p.Accent : (hover == i ? p.RowHover : p.Card))) g.FillPath(fill, path);
@@ -258,7 +261,7 @@ class Flyout : Form
                     if (active && hover == i) using (SolidBrush hb = new SolidBrush(Color.FromArgb(26, 255, 255, 255))) g.FillPath(hb, path);
                 }
                 string line1 = active ? "Mac" : "Windows";
-                string line2 = active ? (state == Art.Connected ? "Click to take back" : "Waiting…")
+                string line2 = active ? (mine == Art.Connected ? "Click to take back" : "Waiting…")
                                       : all[i].Bounds.Width + " × " + all[i].Bounds.Height;
                 RectangleF top = new RectangleF(r.X, r.Y + r.Height / 2 - 19 * s, r.Width, 20 * s);
                 RectangleF bottom = new RectangleF(r.X, r.Y + r.Height / 2 + 1 * s, r.Width, 16 * s);
@@ -356,7 +359,7 @@ class Flyout : Form
         if (h == HitStay) { t.StayAvailable = !t.StayAvailable; Invalidate(); return; }
         if (h == HitPair) { t.PromptSetup(null); return; }
         if (h >= HitMac) { t.PromptSetup(macs[h - HitMac].Host); return; }
-        if (t.State != Art.Off && t.ActiveScreen == h) t.Stop(); else t.Start(h);
+        if (t.ScreenState(h) != Art.Off) t.StopScreen(h); else t.Start(h);
         Invalidate();
     }
 }

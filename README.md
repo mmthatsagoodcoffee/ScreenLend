@@ -50,6 +50,7 @@ Download both files from the [latest release](../../releases/latest).
 - **PC:** click the tray icon, click a monitor to lend it, click it again to take it back. While a monitor is lent, `Ctrl+Alt+Q` takes it back and `Ctrl+Alt+P` opens the panel on a monitor that is still yours, from anywhere. That helps when the lent monitor is the one with the taskbar.
 - **Mac:** `⌘⌥⇧W` pauses and resumes the display without losing window positions. Quitting the app removes the display.
 - **More Macs:** tray panel → **Pair another Mac**. Each Mac has its own code. Click a paired Mac to edit or remove it.
+- **Two monitors:** Mac menu → Displays → **Two displays**, then click a second monitor in the PC's tray panel. The first monitor you lend shows the Mac's first display, the second its second. Click one to take only that one back.
 - **Nobody at the PC:** turn on **Stay available to the Mac** in the tray panel. The PC then waits for the Mac from startup, on the monitor used last, so the display can be started and moved from the Mac alone.
 - **Display size:** Mac menu → Display Size. Pick the resolution of the PC monitor.
 - **Extend or mirror:** Mac menu → Mode. Extend gives the Mac a separate desktop on the PC monitor; Mirror shows the Mac's own screen there. It switches while the display is on.
@@ -61,7 +62,7 @@ There is no keyboard or mouse sharing: the Mac's own keyboard and pointer work o
 
 ```
 Mac: virtual display -> capture (only when pixels change) -> HEVC 4:4:4 hardware encode
-       -> AES-256-GCM records over TCP :48100
+       -> AES-256-GCM records over TCP :48100 (a second display: its own stream on :48101)
 PC:  tray app authenticates, decrypts -> mpv (GPU decode, borderless fullscreen on the chosen monitor)
      and reports its monitors back, so the Mac can choose one
 ```

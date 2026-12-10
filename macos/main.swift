@@ -15,6 +15,7 @@ struct Config {
     var monitorsFile = "\(NSHomeDirectory())/.cache/screenlend/monitors"
     var controlFile = "\(NSHomeDirectory())/.cache/screenlend/control"
     var mirror = false
+    var serial: UInt32 = 1
 
     static func parse() -> Config {
         var c = Config()
@@ -39,6 +40,7 @@ struct Config {
             case "--state-file": if let v = nextVal() { c.stateFile = v }
             case "--key-file":   if let v = nextVal() { c.keyFile = v }
             case "--mirror":     if let v = nextVal() { c.mirror = (v == "1" || v == "true") }
+            case "--serial":     if let v = nextVal(), let n = UInt32(v), n >= 1 { c.serial = n }
             case "--monitors-file": if let v = nextVal() { c.monitorsFile = v }
             case "--control-file":  if let v = nextVal() { c.controlFile = v }
             case "--help", "-h":
@@ -54,6 +56,7 @@ struct Config {
                   --hidpi <0|1>      Enable 2x HiDPI backing store (default: 0)
                   --name <string>    Virtual display name (default: "ScreenLend")
                   --mirror <0|1>     Mirror the Mac's main display instead of extending it (default: 0)
+                  --serial <n>       Display number, 1 or 2; a second sender uses 2, with its own --port and --name
                   --monitors-file <path>  Where the connected PC's monitor list is written
                   --control-file <path>   Commands read on SIGHUP: "mirror=0|1" or "show=<PC monitor index>"
                   --key-file <path>  Pairing code file (default: ~/.config/screenlend/pairing.code,
@@ -94,7 +97,8 @@ final class AppRunner {
             height: config.height,
             refreshRate: Double(config.fps),
             hiDPI: config.hiDPI,
-            name: config.displayName
+            name: config.displayName,
+            serial: config.serial
         )
     }
 
