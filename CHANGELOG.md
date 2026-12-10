@@ -2,6 +2,14 @@
 
 Both apps must run the same minor version: 0.1.x and 0.2.x do not connect to each other. Pairing codes carry over between versions.
 
+## 0.2.2
+
+Windows only; the Mac app is unchanged from 0.2.0.
+
+- The app keeps a small log (`%LOCALAPPDATA%\ScreenLend\screenlend.log`) of starts, exits, state changes and errors, so an unexpected stop can be explained. No pairing codes are written to it.
+- An error in the panel no longer closes the app.
+- The panel opens on the screen you clicked while the PC is only waiting for the Mac. It moves to another screen only when the Mac picture covers that one.
+
 ## 0.2.1
 
 Windows only; the Mac app is unchanged from 0.2.0.

@@ -212,6 +212,35 @@ static class Mpv
     }
 }
 
+// %LOCALAPPDATA%\ScreenLend\screenlend.log: starts, stops, state changes and errors, so that
+// "it stopped running" can be explained afterwards. No pairing codes are written to it.
+static class Log
+{
+    static readonly object gate = new object();
+    static readonly string File1 = Path.Combine(Settings.Dir, "screenlend.log");
+    const long MaxBytes = 256 * 1024;
+
+    public static void Write(string message)
+    {
+        try
+        {
+            lock (gate)
+            {
+                Directory.CreateDirectory(Settings.Dir);
+                FileInfo fi = new FileInfo(File1);
+                if (fi.Exists && fi.Length > MaxBytes)
+                {
+                    string old = File1 + ".1";
+                    File.Delete(old);
+                    File.Move(File1, old);
+                }
+                File.AppendAllText(File1, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + message + Environment.NewLine);
+            }
+        }
+        catch { }
+    }
+}
+
 sealed class BadCodeException : Exception { }
 sealed class VersionMismatchException : Exception { }
 

@@ -13,7 +13,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("ScreenLend")]
 [assembly: AssemblyProduct("ScreenLend")]
 [assembly: AssemblyDescription("Lend a PC monitor to a Mac as an extended display")]
-[assembly: AssemblyVersion("0.2.1.0")]
+[assembly: AssemblyVersion("0.2.2.0")]
 
 static class Program
 {
@@ -43,6 +43,13 @@ static class Program
         {
             if (!created) return 0;
             SetProcessDPIAware();
+            Log.Write("started, version " + Assembly.GetExecutingAssembly().GetName().Version);
+            // An error in the UI is logged and the app keeps running; anything else is logged before it ends.
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e) { Log.Write("UI error: " + e.Exception); };
+            AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e) { Log.Write("fatal error: " + e.ExceptionObject); };
+            AppDomain.CurrentDomain.ProcessExit += delegate { Log.Write("process exit"); };
+            SystemEvents.SessionEnding += delegate(object s, SessionEndingEventArgs e) { Log.Write("Windows session ending: " + e.Reason); };
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new Tray(Array.IndexOf(args, "--show") >= 0));
@@ -166,7 +173,7 @@ class Tray : ApplicationContext
         flyout = new Flyout(this);
         hotKeys = new HotKeys(delegate(int id)
         {
-            if (id == HotKeys.TakeBack) Stop();
+            if (id == HotKeys.TakeBack) { Log.Write("Ctrl+Alt+Q pressed"); Stop(); }
             else if (flyout.Visible) flyout.Hide();
             else flyout.ShowNearTray();
         });
@@ -245,6 +252,7 @@ class Tray : ApplicationContext
         if (moved && flyout.Visible) flyout.Invalidate();
         if (hotKeys != null) hotKeys.Enable(st != Receiver.Off);
         if (!force && st == lastStatus && light == lastLight) return;
+        if (st != lastStatus) Log.Write("state: " + StatusLine + (screen >= 0 ? " (monitor " + screen + ")" : ""));
         lastStatus = st; lastLight = light;
         int sz = Math.Max(16, SystemInformation.SmallIconSize.Width);
         using (Bitmap b = Art.TrayBitmap(sz, State, light))
@@ -283,6 +291,7 @@ class Tray : ApplicationContext
 
     public void Quit()
     {
+        Log.Write("quit chosen by the user");
         hotKeys.Dispose();
         receiver.Stop(); timer.Stop(); tray.Visible = false; tray.Dispose(); ExitThread();
     }

@@ -138,11 +138,12 @@ class Flyout : Form
         float h = CardTop + rowCount * RowH + 44;
         Size = new Size((int)(348 * s), (int)(h * s));
         // Prefer the screen under the cursor, but never open under the lent monitor's
-        // fullscreen picture when there is another screen.
+        // fullscreen picture when there is another screen. While only waiting for the Mac nothing
+        // covers that monitor, so the panel stays where the click was.
         Screen target = Screen.FromPoint(Cursor.Position);
         Screen[] screens = Screen.AllScreens;
         int lent = t.ActiveScreen;
-        if (screens.Length > 1 && lent >= 0 && lent < screens.Length && target.DeviceName == screens[lent].DeviceName)
+        if (t.State == Art.Connected && screens.Length > 1 && lent >= 0 && lent < screens.Length && target.DeviceName == screens[lent].DeviceName)
             target = screens[lent == 0 ? 1 : 0];
         Rectangle wa = target.WorkingArea;
         Location = new Point(wa.Right - Width - (int)(12 * s), wa.Bottom - Height - (int)(12 * s));
