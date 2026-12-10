@@ -18,6 +18,12 @@ final class MenuBarController: NSObject {
     private var monitorsPath: String { "\(cacheDir)/monitors" }
     private var controlPath: String { "\(cacheDir)/control" }
 
+    /// Files of the second display's sender carry a "2": state2, sender2.log, monitors2, control2.
+    private func path(_ base: String, display: Int) -> String {
+        "\(cacheDir)/\(base)\(display == 0 ? "" : "\(display + 1)")"
+    }
+    private static let secondPort = 48101
+
     private var statusItem: NSStatusItem!
     private var statusMenuItem: NSMenuItem!
     private var toggleMenuItem: NSMenuItem!
@@ -29,9 +35,11 @@ final class MenuBarController: NSObject {
     private var mirrorItem: NSMenuItem!
     private var pcMonitorItem: NSMenuItem!
     private var pcMonitorMenu: NSMenu!
+    private var displayCountItems: [NSMenuItem] = []
     private var hotKeyRef: EventHotKeyRef?
     private var pollTimer: Timer?
     private var sender: Process?
+    private var secondSender: Process?
     private var lastState: BridgeState = .off
     private var warnedAboutPermission = false
 
@@ -58,6 +66,9 @@ final class MenuBarController: NSObject {
     }
 
     private var mirror: Bool { UserDefaults.standard.bool(forKey: "mirror") }
+
+    /// One display, or two when the PC lends two monitors.
+    private var displayCount: Int { UserDefaults.standard.integer(forKey: "displays") == 2 ? 2 : 1 }
 
     private var pairingCode: String {
         (try? Pairing.loadOrCreate()) ?? ""
@@ -150,6 +161,18 @@ final class MenuBarController: NSObject {
         modeItem.submenu = modeMenu
         menu.addItem(modeItem)
 
+        let countMenu = NSMenu()
+        for (i, title) in ["One display", "Two displays (the PC lends two monitors)"].enumerated() {
+            let item = NSMenuItem(title: title, action: #selector(onDisplayCount(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = i + 1
+            countMenu.addItem(item)
+            displayCountItems.append(item)
+        }
+        let countItem = NSMenuItem(title: "Displays", action: nil, keyEquivalent: "")
+        countItem.submenu = countMenu
+        menu.addItem(countItem)
+
         pcMonitorMenu = NSMenu()
         pcMonitorMenu.autoenablesItems = false
         pcMonitorItem = NSMenuItem(title: "Show on PC Monitor", action: nil, keyEquivalent: "")
@@ -188,7 +211,8 @@ final class MenuBarController: NSObject {
         }
         switch state {
         case .active:
-            statusMenuItem.title = mirror ? "● Mirrored display on" : "● Extended display on"
+            statusMenuItem.title = (mirror ? "● Mirrored display on" : "● Extended display on")
+                + (displayCount == 2 ? ", and a second display" : "")
             toggleMenuItem.title = "Pause Display (keep windows)  ⌘⌥⇧W"
         case .parked:
             statusMenuItem.title = "◐ Display paused"
@@ -208,12 +232,13 @@ final class MenuBarController: NSObject {
         }
         extendItem.state = mirror ? .off : .on
         mirrorItem.state = mirror ? .on : .off
+        for item in displayCountItems { item.state = item.tag == displayCount ? .on : .off }
         rebuildPCMonitorMenu(state: state)
     }
 
     /// The monitors of the connected PC, as the sender last reported them (see writeMonitors in main.swift).
-    private func pcMonitors() -> (current: Int?, titles: [String]) {
-        guard let raw = try? String(contentsOfFile: monitorsPath, encoding: .utf8) else { return (nil, []) }
+    private func pcMonitors(display: Int) -> (current: Int?, titles: [String]) {
+        guard let raw = try? String(contentsOfFile: path("monitors", display: display), encoding: .utf8) else { return (nil, []) }
         var current: Int?
         var titles: [String] = []
         for line in raw.split(separator: "\n") {
@@ -228,26 +253,42 @@ final class MenuBarController: NSObject {
 
     private func rebuildPCMonitorMenu(state: BridgeState) {
         pcMonitorMenu.removeAllItems()
-        let pc = state == .active ? pcMonitors() : (current: nil, titles: [])
-        if pc.titles.isEmpty {
-            let none = NSMenuItem(title: state == .active ? "No PC connected" : "Start the display first", action: nil, keyEquivalent: "")
+        guard state == .active else {
+            let none = NSMenuItem(title: "Start the display first", action: nil, keyEquivalent: "")
             none.isEnabled = false
             pcMonitorMenu.addItem(none)
             return
         }
-        for (i, title) in pc.titles.enumerated() {
-            let item = NSMenuItem(title: title, action: #selector(onPCMonitor(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = i
-            item.state = pc.current == i ? .on : .off
-            pcMonitorMenu.addItem(item)
+        // One section per Mac display. A menu item's tag is display * 100 + PC monitor index.
+        for display in 0..<displayCount {
+            if displayCount > 1 {
+                if display > 0 { pcMonitorMenu.addItem(NSMenuItem.separator()) }
+                let header = NSMenuItem(title: display == 0 ? "First display" : "Second display", action: nil, keyEquivalent: "")
+                header.isEnabled = false
+                pcMonitorMenu.addItem(header)
+            }
+            let pc = pcMonitors(display: display)
+            if pc.titles.isEmpty {
+                let none = NSMenuItem(title: "No PC connected", action: nil, keyEquivalent: "")
+                none.isEnabled = false
+                pcMonitorMenu.addItem(none)
+                continue
+            }
+            for (i, title) in pc.titles.enumerated() {
+                let item = NSMenuItem(title: title, action: #selector(onPCMonitor(_:)), keyEquivalent: "")
+                item.target = self
+                item.tag = display * 100 + i
+                item.state = pc.current == i ? .on : .off
+                pcMonitorMenu.addItem(item)
+            }
         }
     }
 
-    /// Hands one command to the running sender (it reads the control file on SIGHUP).
-    private func sendControl(_ command: String) {
+    /// Hands one command to one display's sender. Every sender gets the signal; only the one
+    /// whose control file exists acts on it.
+    private func sendControl(_ command: String, display: Int = 0) {
         guard senderIsRunning() else { return }
-        try? (command + "\n").write(toFile: controlPath, atomically: true, encoding: .utf8)
+        try? (command + "\n").write(toFile: path("control", display: display), atomically: true, encoding: .utf8)
         signalSender("HUP")
     }
 
@@ -294,6 +335,9 @@ final class MenuBarController: NSObject {
         try? FileManager.default.removeItem(atPath: statePath)
         try? FileManager.default.removeItem(atPath: monitorsPath)
         try? FileManager.default.removeItem(atPath: controlPath)
+        for base in ["state", "monitors", "control"] {
+            try? FileManager.default.removeItem(atPath: path(base, display: 1))
+        }
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: senderPath)
@@ -311,6 +355,35 @@ final class MenuBarController: NSObject {
         }
         sender = p
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in self?.checkSenderStartup() }
+        if displayCount == 2 {
+            // Let the first display settle before macOS is asked for another one.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in self?.startSecondSender() }
+        }
+    }
+
+    /// The second display: its own sender on the next port, always extended.
+    private func startSecondSender() {
+        guard displayCount == 2, let first = sender, first.isRunning, !(secondSender?.isRunning ?? false) else { return }
+        let log2 = path("sender", display: 1) + ".log"
+        FileManager.default.createFile(atPath: log2, contents: nil)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: senderPath)
+        p.arguments = ["--width", "\(width)", "--height", "\(height)", "--fps", "\(fps)",
+                       "--bitrate", "\(bitrate)", "--state-file", path("state", display: 1),
+                       "--mirror", "0", "--serial", "2", "--name", "ScreenLend 2",
+                       "--port", "\(MenuBarController.secondPort)",
+                       "--monitors-file", path("monitors", display: 1),
+                       "--control-file", path("control", display: 1)]
+        if let log = FileHandle(forWritingAtPath: log2) {
+            p.standardOutput = log
+            p.standardError = log
+        }
+        do { try p.run() } catch {
+            alert("Could not start the second display", error.localizedDescription)
+            return
+        }
+        secondSender = p
+        refreshSoon()
     }
 
     private func checkSenderStartup() {
@@ -336,8 +409,11 @@ final class MenuBarController: NSObject {
     func stopSender() {
         signalSender("TERM")
         sender = nil
+        secondSender = nil
         try? FileManager.default.removeItem(atPath: statePath)
         try? FileManager.default.removeItem(atPath: monitorsPath)
+        try? FileManager.default.removeItem(atPath: path("state", display: 1))
+        try? FileManager.default.removeItem(atPath: path("monitors", display: 1))
     }
 
     private func restartSenderIfRunning() {
@@ -429,8 +505,15 @@ final class MenuBarController: NSObject {
         updateUI(state: lastState)
     }
 
+    @objc func onDisplayCount(_ item: NSMenuItem) {
+        guard item.tag != displayCount else { return }
+        UserDefaults.standard.set(item.tag, forKey: "displays")
+        restartSenderIfRunning()
+        updateUI(state: lastState)
+    }
+
     @objc func onPCMonitor(_ item: NSMenuItem) {
-        sendControl("show=\(item.tag)")
+        sendControl("show=\(item.tag % 100)", display: item.tag / 100)
         refreshSoon()
     }
 

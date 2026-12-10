@@ -6,6 +6,10 @@ This is a small pre-shared-key protocol built from standard primitives (SHA-256,
 
 v2 adds a channel back from the PC (its monitor list) and a control record from the Mac ("show on monitor N"). v1 and v2 do not interoperate: each side closes the connection on the other's magic, so both apps must be updated together. Pairing codes carry over.
 
+## Two displays
+
+When the Mac offers two displays, each is an independent connection: the first display on port 48100, the second on port 48101, with the same pairing key and everything below applying to each. The PC opens one connection per monitor it lends. In MONITORS, `current` is the monitor showing that connection's display. The PC ignores a SHOW that names a monitor its other connection is using.
+
 ## Pairing key
 
 The Mac generates a pairing code once: 25 symbols from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` (125 bits of randomness), shown as `XXXXX-XXXXX-XXXXX-XXXXX-XXXXX`. The user types it into the PC once.

@@ -20,8 +20,10 @@ sealed class MacEntry
 
 static class Settings
 {
-    public static readonly string Dir = Path.Combine(
+    public static readonly string RealDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ScreenLend");
+    // Tests point SCREENLEND_DIR at an empty folder to run with their own pairings and preferences.
+    public static readonly string Dir = Environment.GetEnvironmentVariable("SCREENLEND_DIR") ?? RealDir;
     static readonly string MacsFile = Path.Combine(Dir, "macs.bin");
     public const int DefaultPort = 48100;
     static readonly string PrefsFile = Path.Combine(Dir, "prefs.txt");
@@ -69,7 +71,30 @@ static class Settings
         set { SetPref("stayAvailable", value ? "1" : "0"); }
     }
 
-    // The monitor last lent to the Mac, or -1.
+    // The monitors lent to the Mac when the app last ran, in slot order.
+    public static List<int> LastScreens
+    {
+        get
+        {
+            List<int> list = new List<int>();
+            string raw = Pref("lastScreens");
+            if (raw == null) { int one = LastScreen; if (one >= 0) list.Add(one); return list; }
+            foreach (string part in raw.Split(','))
+            {
+                int n;
+                if (int.TryParse(part.Trim(), out n) && n >= 0 && !list.Contains(n)) list.Add(n);
+            }
+            return list;
+        }
+        set
+        {
+            List<string> parts = new List<string>();
+            foreach (int n in value) parts.Add(n.ToString());
+            SetPref("lastScreens", string.Join(",", parts.ToArray()));
+        }
+    }
+
+    // The monitor last lent to the Mac, or -1. Older versions stored only this one.
     public static int LastScreen
     {
         get { int n; return int.TryParse(Pref("lastScreen"), out n) ? n : -1; }
@@ -111,7 +136,7 @@ static class Settings
 // Portable mpv does the decoding and presentation. Fetched once from the usual Windows builds.
 static class Mpv
 {
-    public static readonly string Folder = Path.Combine(Settings.Dir, "mpv");
+    public static readonly string Folder = Path.Combine(Settings.RealDir, "mpv");
     public static readonly string Exe = Path.Combine(Folder, "mpv.exe");
 
     public static string Ensure()
@@ -184,7 +209,7 @@ static class Mpv
     public static Process Start(int screen)
     {
         string conf = Path.Combine(Settings.Dir, "input.conf");
-        File.WriteAllText(conf, InputConf);
+        try { File.WriteAllText(conf, InputConf); } catch (IOException) { } // another player is reading it
         List<string> a = new List<string>(new string[] {
             "--no-config", "--profile=low-latency", "--untimed", "--no-cache",
             "--stream-buffer-size=4k", "--demuxer-readahead-secs=0", "--demuxer-max-bytes=64KiB", "--demuxer-max-back-bytes=0",
@@ -193,7 +218,7 @@ static class Mpv
             "--vo=gpu", "--gpu-dumb-mode=yes", "--dither-depth=no", "--swapchain-depth=2", "--video-latency-hacks=yes",
             "--no-osc", "--no-osd-bar", "--no-input-default-bindings", "\"--input-conf=" + conf + "\"",
             "--cursor-autohide=always", "--background-color=#000000", "--title=ScreenLend",
-            "--msg-level=all=info", "\"--log-file=" + Path.Combine(Settings.Dir, "mpv.log") + "\"",
+            "--msg-level=all=info", "\"--log-file=" + Path.Combine(Settings.Dir, "mpv-" + screen + ".log") + "\"",
             "--gpu-api=d3d11", "--d3d11-sync-interval=1" });
         if (HasNvidia()) a.AddRange(new string[] { "--hwdec=nvdec", "--vd-lavc-threads=1" });
         else a.AddRange(new string[] { "--hwdec=no", "--vd-lavc-threads=4", "--vd-lavc-o=thread_type=slice" });
@@ -305,6 +330,7 @@ sealed class Receiver
     public volatile string ConnectedHost = "";
     public volatile string BadCodeHost = "";  // Mac with the latest pairing or version problem
     public volatile int ScreenIndex = -1;     // monitor showing the Mac; the Mac can change it (SHOW)
+    public Func<int, bool> CanShow;           // may the Mac move this picture to that monitor? (another slot may hold it)
 
     readonly object gate = new object();
     readonly object sendLock = new object();  // one writer at a time, so counters match wire order
@@ -562,6 +588,7 @@ sealed class Receiver
                     {
                         int want = plain[1];
                         if (want == ScreenIndex || want >= Monitors.Count) continue;
+                        if (CanShow != null && !CanShow(want)) continue;
                         // New player first, then drop the old one. The Mac sends a key frame
                         // when it gets the MONITORS record, so the new player syncs on that.
                         Process old = p;

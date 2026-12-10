@@ -13,7 +13,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("ScreenLend")]
 [assembly: AssemblyProduct("ScreenLend")]
 [assembly: AssemblyDescription("Lend a PC monitor to a Mac as an extended display")]
-[assembly: AssemblyVersion("0.2.2.0")]
+[assembly: AssemblyVersion("0.3.0.0")]
 
 static class Program
 {
@@ -26,6 +26,18 @@ static class Program
         if (args.Length == 3 && args[0] == "--write-png") { Art.WritePng(args[1], int.Parse(args[2])); return 0; }
         if (args.Length == 1 && args[0] == "--self-test") return SelfTest.Run();
         if (args.Length == 6 && args[0] == "--run") return RunHeadless(args);
+        if (args.Length == 3 && args[0] == "--pair")
+        {
+            // --pair <host> <code>: add or replace a paired Mac without the dialog (scripts and tests).
+            string code = Pairing.Normalize(args[2]);
+            if (code == null) return 2;
+            List<MacEntry> macs = Settings.Macs;
+            macs.RemoveAll(delegate(MacEntry m) { return m.Host == args[1]; });
+            MacEntry added = new MacEntry(); added.Host = args[1]; added.Code = code;
+            macs.Add(added);
+            Settings.Macs = macs;
+            return 0;
+        }
         if (args.Length == 3 && args[0] == "--render-panel")
         {
             // README pictures: the panel with sample data, in the light or dark palette.
@@ -134,16 +146,18 @@ class Tray : ApplicationContext
     readonly NotifyIcon tray = new NotifyIcon();
     readonly ContextMenuStrip menu = new ContextMenuStrip();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
-    readonly Receiver receiver = new Receiver();
+    // One receiver per lent monitor. Slot n connects to the Mac's port 48100 + n, which
+    // carries the Mac's display n + 1.
+    public const int Slots = 2;
+    readonly Receiver[] receivers = new Receiver[Slots];
+    string lastSignature = "";
     readonly Flyout flyout;
-    int lastStatus = -1;
     bool lastLight;
     string shownError = "";
     IntPtr lastIcon = IntPtr.Zero;
 
     // What the flyout draws: Art.Off / Art.Waiting / Art.Connected
     public int State { get; private set; }
-    public int ActiveScreen { get; private set; }
     public bool Problem { get; private set; }
     public string StatusLine { get; private set; }
     public string ProblemLabel { get; private set; }
@@ -156,20 +170,27 @@ class Tray : ApplicationContext
 
     // Sample state for --render-panel: connected to one Mac, nothing running.
     readonly string sampleHost;
+    readonly int sampleScreen = -1;
 
     public Tray(string sampleHost, int sampleScreen)
     {
         this.sampleHost = sampleHost;
         State = Art.Connected;
-        ActiveScreen = sampleScreen;
+        this.sampleScreen = sampleScreen;
         StatusLine = "Connected to " + sampleHost;
         ProblemLabel = "";
     }
 
     public Tray(bool showPanel)
     {
-        ActiveScreen = -1;
         StatusLine = "";
+        for (int i = 0; i < Slots; i++)
+        {
+            int slot = i;
+            receivers[i] = new Receiver();
+            // The Mac may move a picture only to a monitor no other slot is using.
+            receivers[i].CanShow = delegate(int screen) { int holder = SlotOn(screen); return holder < 0 || holder == slot; };
+        }
         flyout = new Flyout(this);
         hotKeys = new HotKeys(delegate(int id)
         {
@@ -193,23 +214,24 @@ class Tray : ApplicationContext
         timer.Start();
         SystemEvents.DisplaySettingsChanged += delegate
         {
-            receiver.SendMonitors();
+            foreach (Receiver r in receivers) r.SendMonitors();
             if (flyout.Visible) flyout.Invalidate();
         };
 
-        // Stay available: wait for the Mac from the start, on the monitor used last time.
+        // Stay available: wait for the Mac from the start, on the monitors used last time.
         if (Settings.StayAvailable && Settings.Macs.Count > 0)
         {
             Screen[] all = Screen.AllScreens;
-            int n = Settings.LastScreen;
-            if (n < 0 || n >= all.Length)
+            List<int> wanted = new List<int>();
+            foreach (int n in Settings.LastScreens) if (n < all.Length && wanted.Count < Slots) wanted.Add(n);
+            if (wanted.Count == 0)
             {
-                n = 0;
-                for (int i = 0; i < all.Length; i++) if (all[i].Primary) n = i;
+                int primary = 0;
+                for (int i = 0; i < all.Length; i++) if (all[i].Primary) primary = i;
+                wanted.Add(primary);
             }
-            Start(n);
+            foreach (int n in wanted) Start(n);
         }
-
         if (showPanel)
         {
             System.Windows.Forms.Timer once = new System.Windows.Forms.Timer();
@@ -219,41 +241,78 @@ class Tray : ApplicationContext
         }
     }
 
+    // Which slot is lending this monitor, or -1.
+    int SlotOn(int screen)
+    {
+        for (int i = 0; i < Slots; i++)
+            if (receivers[i].Status != Receiver.Off && receivers[i].ScreenIndex == screen) return i;
+        return -1;
+    }
+
+    // Art.Off / Art.Waiting / Art.Connected for one monitor.
+    public int ScreenState(int screen)
+    {
+        if (sampleHost != null) return screen == sampleScreen ? Art.Connected : Art.Off;
+        int slot = SlotOn(screen);
+        if (slot < 0) return Art.Off;
+        return receivers[slot].Status == Receiver.Connected ? Art.Connected : Art.Waiting;
+    }
+
+    List<int> LentScreens()
+    {
+        List<int> list = new List<int>();
+        foreach (Receiver r in receivers) if (r.Status != Receiver.Off) list.Add(r.ScreenIndex);
+        return list;
+    }
+
     public void RefreshState(bool force)
     {
-        int st = receiver.Status;
         bool light = Theme.LightTaskbar();
-        // The Mac can move the picture to another monitor, so the receiver knows best.
-        int screen = st == Receiver.Off ? -1 : receiver.ScreenIndex;
-        bool moved = screen != ActiveScreen;
-        ActiveScreen = screen;
-        if (moved && screen >= 0) Settings.LastScreen = screen;
-
-        State = st == Receiver.Connected ? Art.Connected : (st == Receiver.Off ? Art.Off : Art.Waiting);
-        Problem = st == Receiver.BadCode || st == Receiver.VersionMismatch;
-        ProblemLabel = st == Receiver.VersionMismatch ? "Update needed" : "Code mismatch";
-        switch (st)
+        int connected = 0, lent = 0;
+        string host = "", signature = "";
+        Receiver problem = null, preparing = null;
+        foreach (Receiver r in receivers)
         {
-            case Receiver.VersionMismatch: StatusLine = "ScreenLend on the Mac is a different version"; break;
-            case Receiver.Connected: StatusLine = "Connected to " + receiver.ConnectedHost; break;
-            case Receiver.Waiting: StatusLine = "Waiting for the Mac…"; break;
-            case Receiver.Preparing: StatusLine = "Downloading the video player (first run)…"; break;
-            case Receiver.BadCode: StatusLine = "Pairing code doesn't match on " + receiver.BadCodeHost; break;
-            default: StatusLine = "Off. Click a monitor to lend it to the Mac."; break;
+            int st = r.Status;
+            signature += st + ":" + (st == Receiver.Off ? -1 : r.ScreenIndex) + ";";
+            if (st == Receiver.Off) continue;
+            lent++;
+            if (st == Receiver.Connected) { connected++; if (host == "") host = r.ConnectedHost; }
+            else if ((st == Receiver.BadCode || st == Receiver.VersionMismatch) && problem == null) problem = r;
+            else if (st == Receiver.Preparing) preparing = r;
+        }
+        if (connected > 0) problem = null; // a second slot that cannot connect is not worth an alarm
+
+        State = connected > 0 ? Art.Connected : (lent > 0 ? Art.Waiting : Art.Off);
+        Problem = problem != null;
+        ProblemLabel = problem != null && problem.Status == Receiver.VersionMismatch ? "Update needed" : "Code mismatch";
+        if (connected > 1) StatusLine = connected + " monitors lent to " + host;
+        else if (connected == 1) StatusLine = "Connected to " + host + (lent > 1 ? ". Second monitor is waiting." : "");
+        else if (problem != null && problem.Status == Receiver.VersionMismatch) StatusLine = "ScreenLend on the Mac is a different version";
+        else if (problem != null) StatusLine = "Pairing code doesn't match on " + problem.BadCodeHost;
+        else if (preparing != null) StatusLine = "Downloading the video player (first run)…";
+        else if (lent > 0) StatusLine = "Waiting for the Mac…";
+        else StatusLine = "Off. Click a monitor to lend it to the Mac.";
+
+        foreach (Receiver r in receivers)
+        {
+            string err = r.Error;
+            if (err != "" && err != shownError)
+            {
+                shownError = err;
+                Log.Write("error: " + err);
+                tray.ShowBalloonTip(6000, "ScreenLend", err, ToolTipIcon.Warning);
+            }
         }
 
-        string err = receiver.Error;
-        if (err != "" && err != shownError)
+        if (hotKeys != null) hotKeys.Enable(lent > 0);
+        if (!force && signature == lastSignature && light == lastLight) return;
+        if (signature != lastSignature)
         {
-            shownError = err;
-            tray.ShowBalloonTip(6000, "ScreenLend", err, ToolTipIcon.Warning);
+            Log.Write("state: " + StatusLine + " [" + signature + "]");
+            if (lent > 0) Settings.LastScreens = LentScreens(); // the Mac can move a picture, so save what is true now
         }
-
-        if (moved && flyout.Visible) flyout.Invalidate();
-        if (hotKeys != null) hotKeys.Enable(st != Receiver.Off);
-        if (!force && st == lastStatus && light == lastLight) return;
-        if (st != lastStatus) Log.Write("state: " + StatusLine + (screen >= 0 ? " (monitor " + screen + ")" : ""));
-        lastStatus = st; lastLight = light;
+        lastSignature = signature; lastLight = light;
         int sz = Math.Max(16, SystemInformation.SmallIconSize.Width);
         using (Bitmap b = Art.TrayBitmap(sz, State, light))
         {
@@ -266,34 +325,61 @@ class Tray : ApplicationContext
         if (flyout.Visible) flyout.Invalidate();
     }
 
+    // Lends one more monitor. The first lent monitor shows the Mac's display 1, the second its display 2.
     public void Start(int screenIndex)
     {
+        if (SlotOn(screenIndex) >= 0) return;
         List<MacEntry> macs = Settings.Macs;
         if (macs.Count == 0) { PromptSetup(null); macs = Settings.Macs; if (macs.Count == 0) return; }
+        int slot = Slots - 1; // all slots busy: the last one moves to the new monitor
+        for (int i = Slots - 1; i >= 0; i--) if (receivers[i].Status == Receiver.Off) slot = i;
         List<Target> targets = new List<Target>();
-        foreach (MacEntry m in macs) targets.Add(new Target(m.Host, Settings.DefaultPort, Pairing.KeyFromCode(m.Code)));
+        foreach (MacEntry m in macs) targets.Add(new Target(m.Host, Settings.DefaultPort + slot, Pairing.KeyFromCode(m.Code)));
         shownError = "";
-        receiver.Start(targets, screenIndex);
-        ActiveScreen = screenIndex;
-        Settings.LastScreen = screenIndex;
+        receivers[slot].Start(targets, screenIndex);
         RefreshState(true);
     }
 
+    // Takes every lent monitor back.
     public void Stop()
     {
-        receiver.Stop();
-        ActiveScreen = -1;
+        foreach (Receiver r in receivers) r.Stop();
         RefreshState(true);
     }
 
-    public string ConnectedHost { get { return sampleHost ?? receiver.ConnectedHost; } }
-    public string BadCodeHost { get { return receiver.BadCodeHost; } }
+    public void StopScreen(int screenIndex)
+    {
+        int slot = SlotOn(screenIndex);
+        if (slot >= 0) receivers[slot].Stop();
+        RefreshState(true);
+    }
+
+    public string ConnectedHost
+    {
+        get
+        {
+            if (sampleHost != null) return sampleHost;
+            foreach (Receiver r in receivers) if (r.Status == Receiver.Connected) return r.ConnectedHost;
+            return "";
+        }
+    }
+
+    public string BadCodeHost
+    {
+        get
+        {
+            foreach (Receiver r in receivers)
+                if (r.Status == Receiver.BadCode || r.Status == Receiver.VersionMismatch) return r.BadCodeHost;
+            return "";
+        }
+    }
 
     public void Quit()
     {
         Log.Write("quit chosen by the user");
         hotKeys.Dispose();
-        receiver.Stop(); timer.Stop(); tray.Visible = false; tray.Dispose(); ExitThread();
+        foreach (Receiver r in receivers) r.Stop();
+        timer.Stop(); tray.Visible = false; tray.Dispose(); ExitThread();
     }
 
     // Add a Mac (editHost == null) or edit/remove one. Address and pairing code are both
@@ -359,8 +445,13 @@ class Tray : ApplicationContext
             }
             if (!changed) return;
             Settings.Macs = macs;
-            int s = ActiveScreen;
-            if (s >= 0 && receiver.Status != Receiver.Off) { if (macs.Count > 0) Start(s); else Stop(); }
+            // Reconnect what is lent with the new list of Macs.
+            List<int> lentNow = LentScreens();
+            if (lentNow.Count > 0)
+            {
+                Stop();
+                if (macs.Count > 0) foreach (int n in lentNow) Start(n);
+            }
         }
     }
 
@@ -400,8 +491,8 @@ class Tray : ApplicationContext
         stay.Click += delegate { StayAvailable = !StayAvailable; };
         menu.Items.Add(stay);
         menu.Items.Add(new ToolStripSeparator());
-        ToolStripMenuItem off = new ToolStripMenuItem("Take the monitor back");
-        off.Enabled = receiver.Status != Receiver.Off;
+        ToolStripMenuItem off = new ToolStripMenuItem("Take the monitors back");
+        off.Enabled = LentScreens().Count > 0;
         off.Click += delegate { Stop(); };
         menu.Items.Add(off);
         ToolStripMenuItem quit = new ToolStripMenuItem("Quit");
